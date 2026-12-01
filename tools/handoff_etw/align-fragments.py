@@ -1,4 +1,4 @@
-"""Align retained V2 fragment calls and frame stages with same-run ETW data."""
+"""将同次运行中保留的 V2 分片调用、帧阶段与 ETW 调度记录对齐，分解等待区间并检查事件覆盖。"""
 
 import argparse
 from bisect import bisect_right
@@ -85,8 +85,7 @@ class Timeline:
         }
 
     def conflicts_with_thread_timestamp(self, when):
-        # The application reached this clock read on the target thread. Leave
-        # a 2 us margin on either side for integer conversion and boundaries.
+        # 目标线程已执行到这个读钟点。两侧各预留 2 微秒，以容纳整数换算与调度事件边界的舍入误差。
         around = self.measure(when - 2, when + 2)["etw_us"]
         return around["ready"] + around["waiting"] == 4
 
@@ -137,6 +136,7 @@ def detail_window(timeline, label, start, end, base):
     return {"kind": label, **result_window(timeline, start, end, base)}
 
 
+# 把一次分片记录拆成可与调度事件求交的区间，比较发送线程、生产线程在相应阶段的状态。
 def fragment_windows(frame, sender, producer, details):
     sample, ready, first, end = frame_times(frame)
     if "span_us" in frame and int(frame["span_us"]) != end - first:
@@ -292,8 +292,7 @@ def cross_stream_overlaps(selected, sender):
 
 
 def controls(report, timeline, limit):
-    # These rows contain handoff timings, while fragment call windows require
-    # an independently retained fragment_trace frame record.
+    # 这些行只包含帧交接打点，分析单次分片调用窗口还需独立保留的 fragment_trace 帧记录。
     trace = report.get("handoff_trace", {})
     candidates = trace.get("worst_first_dispatch", {}).get("1", [])
     hits = []
@@ -343,8 +342,7 @@ def main(args):
     times = [frame_times(row["frame"]) for row in selected]
     start, end = min(values[0] for values in times), max(values[-1] for values in times)
     sender_metadata = read_json(args.sender_meta)
-    # A later control within the same retained ETL is useful even when the
-    # worst NDI application trace came from an overwritten part of the run.
+    # 若最差 NDI 跟踪落在环形 ETL 已覆盖掉的部分，仍可使用同一 ETL 中较晚且保留完整的对照窗口。
     capture_start = int(sender_metadata["coverage_start_host_us"])
     capture_end = int(sender_metadata["coverage_end_host_us"])
     sender = make_timeline(

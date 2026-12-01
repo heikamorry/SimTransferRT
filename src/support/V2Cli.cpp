@@ -8,10 +8,11 @@ namespace rt::v2 {
 namespace {
 volatile std::sig_atomic_t interrupted = 0;
 
+// 信号处理函数只设置标志。由正常运行循环检查取消条件，并在会话完成清理后保存最终报告。
 void signalHandler(int) {
     interrupted = 1;
 }
-} // namespace
+} // 匿名命名空间结束
 
 int runCli(int argc, char **argv, ReportWriter saveReport, const char *errorPrefix) {
     try {
@@ -40,4 +41,4 @@ int runCli(int argc, char **argv, ReportWriter saveReport, const char *errorPref
         return 2;
     }
 }
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

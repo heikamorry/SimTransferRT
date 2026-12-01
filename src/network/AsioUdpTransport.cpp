@@ -35,9 +35,8 @@ namespace {
 using boost::asio::ip::address_v4;
 using boost::asio::ip::udp;
 
-// Datagram buffers have fixed capacity, bounding what a stalled socket can
-// pin. One completion slot per pool slot, so a completion
-// can never be dropped: it is only produced while its slot is still in flight.
+// 固定容量的报文池限制套接字阻塞时占用的内存。每个槽都有对应的完成记录。
+// 在途槽回收前始终有位置保存它的结果。
 constexpr std::size_t SlotCount = 64;
 constexpr std::size_t SlotBytes = 256 * 1024;
 static_assert(SlotCount * MaxDatagram <= SlotBytes, "send pool exceeds its byte budget");
@@ -46,8 +45,8 @@ struct Slot {
     std::array<std::uint8_t, MaxDatagram> bytes{};
     std::size_t size = 0;
     std::uint64_t token = 0;
-    bool active = false;     // buffer owned by an outstanding operation
-    bool unobserved = false; // completed but not yet reaped by the engine
+    bool active = false;     // 该槽的报文缓冲区仍被在途操作引用。
+    bool unobserved = false; // 完成回调已经到达，等待引擎取走结果。
 };
 
 class AsioUdpTransport final : public IUdpTransport {
@@ -70,8 +69,8 @@ class AsioUdpTransport final : public IUdpTransport {
     }
 
     ~AsioUdpTransport() override {
-        // Cancellation still delivers handlers; observe them before the buffers
-        // and the socket die, otherwise an operation could reference freed memory.
+        // 取消操作后 Asio 仍会交付完成回调。先驱动这些回调，再释放套接字和报文池，
+        // 避免回调访问已析构的对象。
         cancelOutstanding();
         SendCompletion ignoredCompletion;
         for (int i = 0; i < 100000 && inFlight(); ++i)
@@ -146,6 +145,7 @@ class AsioUdpTransport final : public IUdpTransport {
         localPort_ = socket_.local_endpoint(ec).port();
     }
 
+    // 同步发送立即检查发送字节数。异步提交另行保存报文副本，让调用方在返回后即可释放或复用输入缓冲区。
     bool send(const std::uint8_t *data, std::size_t size) override {
         return submitDatagram(data, size, 0) == SendDisposition::Complete;
     }
@@ -212,7 +212,7 @@ class AsioUdpTransport final : public IUdpTransport {
                 socket_.async_send_to(buffer, peer_, std::move(onComplete));
             }
         } catch (...) {
-            // Initiation failed before a handler took ownership of this slot.
+            // 发起调用异常返回时，完成处理器尚未接管该槽，因此由当前路径归还它。
             slot->active = false;
             --inFlight_;
             throw;
@@ -223,11 +223,12 @@ class AsioUdpTransport final : public IUdpTransport {
     bool pollCompletion(SendCompletion &out) override {
         if (!async_)
             return false;
-        // Observe one real handler without an extra idle OS poll per packet.
+        // 此处只驱动一个实际完成处理器，避免每发一包就额外执行一次空轮询。
         if (completionRead_ == completionWrite_)
             context_.poll_one();
         if (completionRead_ == completionWrite_)
             return false;
+        // 完成回调已经入队时直接取结果。只有引擎取走该结果后槽才重新可用，保证报文和令牌一一对应。
         const auto pending = completions_[completionRead_++ % completions_.size()];
         out = pending.value;
         auto &slot = slots_[pending.slot];
@@ -264,8 +265,7 @@ class AsioUdpTransport final : public IUdpTransport {
     }
 
     ReceiveOutcome receiveFeedback(IncomingDatagram &out) override {
-        // The same bound socket carries feedback; read the OS result directly so
-        // an error cannot masquerade as an empty queue.
+        // NACK 从发送时绑定的同一端口返回。直接区分内核读取结果，防止将读失败计为队列为空。
         return readUdpFeedback(static_cast<FeedbackSocket>(socket_.native_handle()), out, error_);
     }
 
@@ -306,6 +306,7 @@ class AsioUdpTransport final : public IUdpTransport {
     }
 
   private:
+    // 池满时返回空指针以报告背压。选槽需同时检查正在发送和已完成待取两种状态。
     Slot *acquire() {
         if (inFlight_ >= SlotCount)
             return nullptr;
@@ -340,17 +341,17 @@ class AsioUdpTransport final : public IUdpTransport {
     int receiveBuffer_ = 0;
     int resetError_ = 0;
     std::string error_;
-    // Both the data slots and the handler allocator must outlive io_context
-    // teardown, including handlers destroyed without invocation after close.
+    // 数据槽与处理器分配器的寿命必须覆盖 io_context 的析构。即使关闭后有处理器只被销毁、没有执行，
+    // 也能安全释放其存储。
     std::unique_ptr<AsioOperationStorage> operationStorage_;
     boost::asio::io_context context_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_{
         context_.get_executor()};
     udp::socket socket_{context_};
 };
-} // namespace
+} // 匿名命名空间结束
 
 std::unique_ptr<IUdpTransport> makeAsioUdpTransport(bool async) {
     return std::make_unique<AsioUdpTransport>(async);
 }
-} // namespace rt
+} // 命名空间 rt 结束

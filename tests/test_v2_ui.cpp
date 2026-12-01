@@ -1,4 +1,7 @@
 #include "ui/V2Window.h"
+#ifdef SIM_MODEL_PREVIEW
+#include "model/PreviewPanel.h"
+#endif
 #include "asio_test_socket.h"
 #include "core/SamplingClock.h"
 #include "ui/MedicalBackdrop.h"
@@ -105,15 +108,12 @@ void iconIdentity() {
     const QIcon icon = rt::ui::appIcon();
     require(!icon.isNull(), "application icon is null");
     const auto sizes = icon.availableSizes();
-    // 20 and 40 exist only in the PNG resource set, so this also proves the
-    // renditions were compiled in rather than the painted fallback being used.
+    // 20 和 40 像素只存在于 PNG 资源组。能取到这些尺寸也验证了资源确已编入程序。
     for (int size : {16, 20, 24, 32, 40, 48, 64, 128, 256})
         require(sizes.contains(QSize(size, size)), "application icon rendition missing");
-    // Decoded by QtGui's built-in PNG reader, so a deployment without the
-    // optional ICO image plugin still gets a window icon.
+    // QtGui 自带 PNG 解码器，部署目录即使没有可选的 ICO 插件也能为窗口加载图标。
     require(!QPixmap(":/icons/app-16.png").isNull(), "PNG icon rendition not compiled in");
-    // Styled combo/spin subcontrols do not fall back to native arrows, so the
-    // glyphs and the rules that reference them are part of the contract.
+    // 下拉框和微调框的子控件被样式表接管后不再使用系统箭头，测试同时检查图形资源和引用它们的规则。
     require(!QPixmap(":/icons/chevron-down.png").isNull(), "combo arrow glyph missing");
     require(!QPixmap(":/icons/spin-up.png").isNull(), "spin arrow glyph missing");
     require(!QPixmap(":/icons/spin-down.png").isNull(), "spin arrow glyph missing");
@@ -340,12 +340,14 @@ void widgetFrameTimingTrace() {
 
 void liveLifecycle() {
     QSettings().clear();
+    QTemporaryDir reports;
+    require(reports.isValid(), "could not create temporary report directory");
     rt::V2WindowRunOptions options;
     options.fragmentTrace = true;
+    options.archiveDirectory = reports.path();
     rt::V2Window w(nullptr, options);
     w.show();
-    const QDir archive(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) +
-                       "/v2-runs");
+    const QDir archive(options.archiveDirectory);
     const auto archivedBefore = archive.entryList({"*.json"}, QDir::Files).size();
     test::UdpSocket reserve(0, 1);
     const auto port = reserve.localPort();
@@ -425,10 +427,9 @@ void liveLifecycle() {
     require(stats->item(0, 1)->text().toULongLong() > 0 &&
                 stats->item(1, 1)->text().toULongLong() > 0,
             "independent modules did not run");
-    // A second automatic-port run must reach the already-pinned receiver.
+    // 第二轮仍使用自动源端口，验证正在运行且已锁定对端的接收器能收到新一轮数据。
     const auto first = w.reportForExport()["sender"].toObject();
-    // This run fails capacity screening before it opens a socket. Its previous port is still
-    // usable.
+    // 本轮在打开套接字前因容量检查失败，先前分配的端口应当仍可继续使用。
     child<QComboBox>(w, "v2NetworkProfile")->setCurrentIndex(0);
     child<QSpinBox>(w, "v2EpBytes")->setValue(2097152);
     start->click();
@@ -463,7 +464,7 @@ void liveLifecycle() {
         if (row["id"] == "gui_local_joint_delivery")
             require(row["status"] == "pass", "second-run frames missing");
     }
-    // Regressing cumulative counts cannot be subtracted from the previous run baseline.
+    // 跨会话累计计数可能回落，此时不能直接减去上一轮的基线。
     auto reset = secondReceiver;
     auto modules = reset["modules"].toObject();
     auto ep = modules["2"].toObject();
@@ -552,9 +553,12 @@ void liveLifecycle() {
             }),
             "four runs were not independently archived");
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main(int argc, char **argv) {
+#ifdef SIM_MODEL_PREVIEW
+    rt::model::PreviewPanel::setDefaultSurfaceFormat();
+#endif
     QApplication app(argc, argv);
     app.setOrganizationName("SimTransferTests");
     app.setApplicationName("V2UiTests");

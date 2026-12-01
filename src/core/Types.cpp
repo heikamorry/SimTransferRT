@@ -3,6 +3,7 @@
 #include <stdexcept>
 
 namespace rt {
+// 将命令行逗号列表转为有序、去重的分片下标集合。允许空项和两端空白，越界值或数字后的多余字符触发异常。
 std::set<std::uint16_t> parseFragmentIds(const std::string &s) {
     std::set<std::uint16_t> out;
     std::istringstream in(s);
@@ -18,4 +19,4 @@ std::set<std::uint16_t> parseFragmentIds(const std::string &s) {
     }
     return out;
 }
-} // namespace rt
+} // 命名空间 rt 结束

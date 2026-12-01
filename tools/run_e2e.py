@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise the actual Qt CLI (or native probe) over isolated loopback UDP ports.
-
-Exit zero means every requested frame has the expected functional outcome.
-Timing misses remain visible and are not part of this small functional matrix.
-"""
+"""使用隔离的本机 UDP 端口运行真实 Qt CLI 或原生探针。退出码为零表示各用例的帧满足预期功能结果。
+严格时序另在报告中保留。"""
 from __future__ import annotations
 import argparse
 import json
@@ -62,8 +59,7 @@ def run_case(sender_path, out, case):
         except (Exception, KeyboardInterrupt) as exc:
             failure = type(exc).__name__ + ': ' + str(exc)
         finally:
-            # Only our process objects are touched, sender first. A failed cleanup
-            # must not skip receiver cleanup or discard the original error context.
+            # 只操作本次创建的子进程，先停发送器。即使某一步清理失败，也继续清理接收器并保留此前异常。
             try:
                 if stop_owned(sender):
                     forced.append('sender')
@@ -71,10 +67,8 @@ def run_case(sender_path, out, case):
                 cleanup_errors.append('sender: ' + repr(exc))
             try:
                 if receiver and receiver.poll() is None:
-                    # Lifetime is relative to sender completion, not receiver startup.
-                    # A cold Debug startup must not consume the reception window.
-                    # The sender already drains its cache; this bounded tail lets the
-                    # receiver finish outstanding 2ms/10ms work before graceful exit.
+                    # 以发送器完成为起点计算接收宽限期，避免冷启动的 Debug 程序消耗接收窗口。
+                    # 发送器已排空缓存，仍留有限时间给接收器完成 2/10 毫秒的定时工作。
                     time.sleep(.2)
                     if stop_owned(receiver):
                         forced.append('receiver')
@@ -125,7 +119,8 @@ def main():
     for case in CASES:
         result = run_case(sender_path, out, case)
         results.append(result)
-        write_json(out / 'summary.json', results)  # Keep finished cases even if a later case fails.
+        # 逐项保存已结束用例的结果，即使后面的用例失败也能查看已有证据。
+        write_json(out / 'summary.json', results)
         print(json.dumps(result), flush=True)
         if (result['failure'] or '').startswith('KeyboardInterrupt:'):
             break

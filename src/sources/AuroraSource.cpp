@@ -11,6 +11,7 @@ CounterTracker::CounterTracker(std::uint32_t increment) : increment_(increment) 
         throw ProtocolError("Aurora counter increment must be positive");
 }
 
+// 用无符号差值处理正常回绕。若差值跨过半个计数空间或不是采样步长的倍数，则另立计数起点。
 CounterObservation CounterTracker::observe(std::uint32_t value) {
     CounterObservation o;
     if (!initialized_) {
@@ -52,7 +53,8 @@ std::optional<MappedTime> ClockMapping::map(std::uint64_t counter) const {
     const bool positive = counter >= counter_;
     auto magnitude = positive ? counter - counter_ : counter_ - counter;
     auto offset = std::floor(static_cast<long double>(magnitude) * 1000000.0L / rate_ + 0.5L);
-    // MSVC long double is binary64: never round a uint64 anchor through floating point.
+    // MSVC 的 long double 与双精度浮点具有相同精度。只把相对差值换算成微秒，
+    // 64 位绝对锚点留在整数域以免丢失低位。
     if (!std::isfinite(offset) || offset < 0 || offset >= std::ldexp(1.0L, 64))
         return std::nullopt;
     auto delta = std::uint64_t(offset);
@@ -62,6 +64,7 @@ std::optional<MappedTime> ClockMapping::map(std::uint64_t counter) const {
     return MappedTime{positive ? time_ + delta : time_ - delta, error_};
 }
 
+// 同一 BX 回复可带多个工具计数。逐工具更新状态，只有可共同解释的计数才产生整帧源时间。
 SourceSample SampleTracker::observe(Bytes b, std::uint64_t hostReadyUs) {
     SourceSample s;
     s.reply = decodeBx(b);
@@ -91,6 +94,7 @@ SourceSample SampleTracker::observe(Bytes b, std::uint64_t hostReadyUs) {
             it = counters_.erase(it);
         else
             ++it;
+    // 设备计数重置会使旧锚点失效。先撤销映射，再分别计算工具源时间，防止跨越重置沿用旧时钟。
     if (reset)
         mapping_.invalidate();
     for (auto &o : s.toolTimes)
@@ -156,7 +160,7 @@ void apiCompatible(const std::string &s) {
         s.substr(6).find_first_not_of("0123456789") != std::string::npos)
         throw ProtocolError("Aurora unsupported API family/major revision");
 }
-} // namespace
+} // 匿名命名空间结束
 
 DeviceSource::DeviceSource(Exchange exchange) : exchange_(std::move(exchange)) {
     if (!exchange_)
@@ -177,7 +181,7 @@ void DeviceSource::enumerate(const std::atomic<bool> &cancel) {
     for (auto h : handles(command("PHSR", "01", 1000, cancel)))
         if (command("PHF", hex2(h), 1000, cancel) != "OKAY")
             throw ProtocolError("Aurora PHF failed");
-    // Re-enumerate after PINIT: dual 5DOF tools may allocate their second handle then.
+    // PINIT 后重新枚举句柄，因为双 5 自由度工具可能在初始化过程中才分配第二个句柄。
     for (unsigned pass = 0; pass < 256; ++pass) {
         auto pending = handles(command("PHSR", "02", 1000, cancel));
         if (pending.empty())
@@ -194,6 +198,8 @@ void DeviceSource::enumerate(const std::atomic<bool> &cancel) {
     handles(command("PHSR", "04", 1000, cancel));
 }
 
+// 按设备状态机依次校验 API 版本、初始化并枚举工具，启动跟踪后再查询两种频率。
+// 任一步异常都会标记 Fault。
 void DeviceSource::connect(const std::atomic<bool> &cancel) {
     if (state_ != SourceState::Disconnected && state_ != SourceState::Fault)
         throw ProtocolError("Aurora source already connected");
@@ -217,11 +223,13 @@ void DeviceSource::connect(const std::atomic<bool> &cancel) {
     }
 }
 
+// 跟踪频率描述物理采样次数，帧计数频率描述计数器每秒增量。换算源时间时两者不能混用。
 void DeviceSource::readFrequencies(const std::atomic<bool> &cancel) {
     trackingHz_ = frequency(command("GET", "Param.Tracking.Track Frequency", 1000, cancel));
     counterHz_ = frequency(command("GET", "Param.Tracking.Frame Frequency", 1000, cancel));
 }
 
+// 采集一条完整 BX 回复，用来源计数分析物理采样，并单独记录主机拿到完整回复的时刻。
 SourceSample DeviceSource::acquire(const std::function<std::uint64_t()> &hostClock,
                                    const std::atomic<bool> &cancel) {
     if (state_ != SourceState::Tracking)
@@ -296,4 +304,4 @@ void ReplaySource::rewind() {
     index_ = 0;
     tracker_.reset();
 }
-} // namespace rt::aurora
+} // 命名空间 rt::aurora 结束

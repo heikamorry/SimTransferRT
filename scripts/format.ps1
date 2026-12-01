@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $formatter = Get-Command $ClangFormat -CommandType Application -ErrorAction Stop
 
-# Limit formatting to project-owned C++ sources; never traverse build/dependency trees.
+# 只枚举项目维护的 C++ 源码，避免递归格式化构建目录或第三方依赖。
 $sourceFiles = @('src', 'tests', 'tools', 'installer') | ForEach-Object {
     Get-ChildItem -LiteralPath (Join-Path $projectRoot $_) -Recurse -File |
         Where-Object { $_.Extension -in '.cpp', '.h' } |

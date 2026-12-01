@@ -3,6 +3,7 @@ setlocal
 cd /d "%~dp0.."
 call scripts\env.cmd
 if errorlevel 1 exit /b 1
+rem 默认启动现有 Debug 程序。Release 分支会定位已有构建目录并先更新 GUI 目标。
 if /I "%~1"=="Release" goto release
 set "BUILD_DIR=build\windows-debug"
 if exist "%BUILD_DIR%\SimTransfer.exe" goto launch

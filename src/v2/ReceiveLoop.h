@@ -13,12 +13,12 @@ struct ReceiveLoopStats {
     std::uint64_t nackBatchesReadabilityUnknown = 0;
 };
 
-// readOne is nonblocking and counts every dequeued datagram, even a rejected one.
-// Observed gaps are handled by readOne immediately. Only wall-clock timers wait
-// for a potential extra batch. They still run under continuous unrelated traffic.
+// readOne 非阻塞，每个实际取出的数据报都消耗批次额度，校验失败的包也算。已观察到的片号缺口立即反馈。
+// 按时间推断的丢包先给队列一次有限的排空机会，连续背景流量也不会无限推迟重试与过期检查。
 template <class Clock, class Stop, class ReadOne, class PollTimers>
 void serviceReceiveBatch(ReceiveLoopStats &stats, Clock now, Stop stopped, ReadOne readOne,
                          PollTimers pollTimers) {
+    // 每批最多出队 64 个报文或处理 500 微秒。持续有数据时最多给两批读取机会，之后强制检查定时器。
     constexpr unsigned maxPackets = 64;
     constexpr std::uint64_t budgetUs = 500;
     for (unsigned batch = 0; batch < 2; ++batch) {
@@ -39,7 +39,7 @@ void serviceReceiveBatch(ReceiveLoopStats &stats, Clock now, Stop stopped, ReadO
             if (now() - start >= budgetUs)
                 break;
         }
-        // On the next iteration a direct read also detects an empty queue.
+        // 下一轮直接尝试读取，同样可以发现队列已空，无需提前再查询一次可读状态。
     }
     if (!stopped()) {
         ++stats.forcedTimerPolls;
@@ -47,4 +47,4 @@ void serviceReceiveBatch(ReceiveLoopStats &stats, Clock now, Stop stopped, ReadO
     }
 }
 
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

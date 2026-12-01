@@ -1,7 +1,5 @@
-"""Independent V2 wire codec. V1 is deliberately not auto-detected.
-
-NACK erratum: CRC at 20+2*N, total 24+2*N, minimum 26 bytes.
-"""
+"""独立实现 V2 线上格式，由调用方明确选择版本。NACK 有 N 个缺片下标时，CRC 位于偏移 20+2N，
+整包为 24+2N 字节，最短 26 字节。"""
 from dataclasses import dataclass
 import struct
 import zlib
@@ -44,6 +42,7 @@ def _finish(data):
 def _header(kind, size, flags=0):
     return struct.pack('<IHBB', MAGIC, size, kind, flags)
 
+# 先核对包长、魔数、类型、标志、保留位和 CRC，再交给对应包型读取具体字段。
 def _check(data, kind, minimum):
     if not minimum <= len(data) <= MAX_DATAGRAM:
         raise ProtocolError('length')
@@ -68,6 +67,7 @@ def encode_data(module_id, frame_id, ts, frame, frag_idx, retry=False):
     body = struct.pack('<B3xIIHHQ', module_id, frame_id, len(frame), frag_idx, count, ts)
     return _finish(_header(1, 36+len(payload), int(retry))+body+payload)
 
+# 由整帧长度独立推导总片数与末片应有的字节数，防止把截断或多出的负载送入接收模型。
 def decode_data(data):
     flags = _check(data, 1, 37)
     module, frame, length, index, count, ts = struct.unpack_from('<B3xIIHHQ', data, 8)
@@ -110,6 +110,7 @@ def decode_status(data):
     sequence, ts = struct.unpack_from('<IQ', data, 12)
     return Status(sequence, ts, bytes(data[24:-4]))
 
+# 每份 NACK 最多列出 724 个下标。一次请求轮次可拆成多份数据报。
 def nack_packets(module_id, frame_id, indices):
     indices = sorted(set(indices))
     return [encode_nack(module_id, frame_id, indices[i:i+724]) for i in range(0,len(indices),724)]

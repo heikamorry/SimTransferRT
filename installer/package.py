@@ -1,4 +1,5 @@
-"""Build an offline MSI/Burn installer and portable ZIP from one CMake Release installation."""
+"""用同一份 CMake Release 安装内容生成离线 MSI、Burn 安装向导和便携 ZIP，
+使三种产物共享同一版本的程序文件。"""
 import argparse
 import hashlib
 import json
@@ -38,6 +39,7 @@ def identifier(prefix, path):
     return prefix + hashlib.sha256(path.lower().encode("utf-8")).hexdigest()[:28]
 
 
+# 从暂存目录生成 WiX 组件。稳定标识使同一路径的组件能在安装与维护阶段正确对应。
 def payload_file(stage, output):
     def node(parent, tag, **attributes):
         return ET.SubElement(parent, f"{{{WIX_NS}}}{tag}", attributes)
@@ -119,7 +121,7 @@ $v=$f.VersionInfo
 
 
 def portable_runtime(stage, cache):
-    # Use the CRT shipped with the same redistributable as the Burn prerequisite.
+    # 取与 Burn 先决组件同一版可再发行包中的 CRT，避免便携版与安装版采用不同的运行库。
     roots = []
     if os.environ.get("VCToolsRedistDir"):
         roots.append(Path(os.environ["VCToolsRedistDir"]))
@@ -139,7 +141,7 @@ def portable_runtime(stage, cache):
 
 def portable_zip(stage, runtime, target):
     files = {p.relative_to(stage).as_posix(): p for p in stage.rglob("*") if p.is_file()}
-    # The portable build loads the CRT beside the application, without running the bootstrapper.
+    # 便携版直接从应用目录加载 CRT，无需先运行安装引导程序。
     del files[REDIST]
     for dll in runtime:
         name = "bin/" + dll.name
@@ -189,6 +191,7 @@ def sign(path, thumbprint):
     run([signtool, "verify", "/pa", path])
 
 
+# 先生成实际承载文件的 MSI，再将它和运行库打入安装向导。签名选项随打包配置传入。
 def build_installer(build, work, stage, version, family, wix_version, thumbprint=None,
                     per_user=False, rollback_test=False):
     env = {**os.environ, "DOTNET_ROLL_FORWARD": "Major"}

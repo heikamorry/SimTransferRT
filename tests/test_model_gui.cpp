@@ -13,6 +13,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QOpenGLFunctions>
+#include <QOpenGLContext>
 #include <QOpenGLWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -56,6 +57,7 @@ void expect(bool ok, const QString &txt) {
         throw std::runtime_error(txt.toUtf8().constData());
 }
 
+// 在不依赖实际渲染速度的情况下驱动 BX 预览队列，验证忙碌时的替换、停止时的收尾和新会话重置。
 void testPreviewQueue() {
     rt::BxPreviewQueue queue;
     auto offer = [&](std::uint64_t completed, std::uint32_t id) {
@@ -226,7 +228,14 @@ int main(int argc, char **argv) {
         testPreviewQueue();
         auto dark = viewport->grabFramebuffer();
         expect(!dark.isNull(), "OpenGL readback");
-        // A complete multi-frame BX object over V2 must use the same decoder.
+#ifdef Q_OS_LINUX
+        const auto *context = viewport->context();
+        expect(context && context->isValid(), "valid native graphics context");
+        if (QSurfaceFormat::defaultFormat().renderableType() == QSurfaceFormat::OpenGLES)
+            expect(context->isOpenGLES() && context->format().majorVersion() >= 3,
+                   "VTK GLES build requires an actual OpenGL ES 3 context");
+#endif
+        // 将多条 BX 回复拼成一个完整对象，经 V2 发送，验证网络输入和本地输入经过同一解码流程。
         auto bxFrame = [](std::uint32_t id, float x) {
             rt::aurora::Reply reply;
             rt::aurora::Tool tool;
@@ -292,15 +301,15 @@ int main(int argc, char **argv) {
             expect(tx.send(objectPacket.bytes.data(), objectPacket.size), "send BX object");
             until(
                 [&] {
-                    // The live table and the asynchronous BX preview refresh independently.
+                    // 实时工具表和异步 BX 预览各自刷新，两者的进度分别检查。
                     return !bxObject.isEmpty() &&
                            info->text().contains(QString("NDI 帧 #%1").arg(object.frameId)) &&
                            state->text().contains("3 点") && live->rowCount() == 1 &&
                            live->item(0, 0) && live->item(0, 0)->text() == "10";
                 },
                 5000);
-            // Pause event delivery while the receiver continues. Preview work must
-            // coalesce before entering Qt's event queue, not only inside the panel.
+            // 暂停 GUI 事件投递，但让接收线程继续。过时预览应在进入 Qt 事件队列前就合并，
+            // 避免界面暂停时积压大对象。
             auto *log = w.findChild<QPlainTextEdit *>();
             expect(log, "run log");
             const auto submissionsBefore = log->toPlainText().count("提交 BX 解码");
@@ -347,7 +356,7 @@ int main(int argc, char **argv) {
         QSignalSpy cancelledObject(panel, &PreviewPanel::bxObjectFinished);
         QSignalSpy unrelatedFileTask(panel, &PreviewPanel::fileTaskFinished);
         panel->showBxObject(objectBytes, "cancelled-network-object");
-        // Let decoding finish without dispatching its queued presentation.
+        // 允许后台先完成解码，刻意暂缓分发已投递的界面展示回调。
         QThread::msleep(100);
         panel->cancel();
         until([&] {
@@ -364,7 +373,7 @@ int main(int argc, char **argv) {
         expect(!invalidObject[0][0].toBool() && unrelatedFileTask.isEmpty() &&
                    info->text() == beforeCancel,
                "failed network decoding changed the view or completed a file task");
-        // Old worker callbacks may already be in the Qt event queue at restart.
+        // 重启接收时，上一会话的回调可能已排入 Qt 事件队列，需要验证它们不会替换新视图。
         panel->showBxObject(objectBytes, "retired-network-object");
         panel->beginReceiveSession();
         expect(!panel->busy(), "restart invalidates an in-flight network preview");
@@ -475,17 +484,27 @@ int main(int argc, char **argv) {
         auto frame = viewport->grabFramebuffer();
         int sky = 0;
         int colored = 0;
+        int modelColored = 0;
+        const QRect modelArea(frame.width() / 4, frame.height() / 4, frame.width() / 2,
+                              frame.height() / 2);
         for (int y = 0; y < frame.height(); y += 3)
             for (int x = 0; x < frame.width(); x += 3) {
                 auto c = frame.pixelColor(x, y);
                 if (std::abs(c.red() - 183) < 4 && std::abs(c.green() - 213) < 4 &&
                     std::abs(c.blue() - 234) < 4)
                     ++sky;
-                else if (c.green() > 25 && c.green() < 190 && std::abs(c.red() - c.blue()) > 15)
+                else if (c.green() > 25 && c.green() < 190 && std::abs(c.red() - c.blue()) > 15) {
                     ++colored;
+                    if (modelArea.contains(x, y))
+                        ++modelColored;
+                }
             }
-        expect(sky > 40 && colored > 5,
-               QString("framebuffer sky=%1 color=%2").arg(sky).arg(colored));
+        expect(sky > 40 && colored > 5 && modelColored > 5,
+               QString("framebuffer sky=%1 color=%2 model=%3 center=%4")
+                   .arg(sky).arg(colored).arg(modelColored)
+                   .arg(frame.pixelColor(frame.rect().center()).name(QColor::HexArgb)));
+        std::cout << "Surface framebuffer samples: sky=" << sky << " color=" << colored
+                  << " model=" << modelColored << '\n';
         saveShot("local-surface.png");
         const auto selectors = panel->findChildren<QComboBox *>();
         auto mode = std::find_if(selectors.begin(), selectors.end(), [](auto combo) {
@@ -586,6 +605,7 @@ int main(int argc, char **argv) {
         QJsonObject result{{"platform", QGuiApplication::platformName()},
                            {"skySamples", sky},
                            {"coloredSamples", colored},
+                           {"modelAreaColoredSamples", modelColored},
                            {"GLRenderer", renderer},
                            {"GLVendor", vendor}};
         if (args.size() > 3) {
@@ -679,7 +699,7 @@ int main(int argc, char **argv) {
                     row["convertVerifyArchiveMs"] = convertTime.elapsed();
                     row["peakAfterConvertBytes"] = memory(true);
                 }
-                // Observe the displayed mesh without extending its lifetime.
+                // 观察网格是否仍被显示，同时避免测试本身延长它的生命周期。
                 vtkWeakPointer<vtkActor> meshActor;
                 vtkWeakPointer<vtkMapper> meshMapper;
                 vtkWeakPointer<vtkDataSet> meshData;

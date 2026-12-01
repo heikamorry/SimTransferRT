@@ -1,4 +1,4 @@
-"""Capture a short visible SimTransferRT loopback and its GUI-thread scheduler trace on Windows."""
+"""在 Windows 上采集一段可见 GUI 的短时回环运行和 GUI 线程调度跟踪，保留同次测量的报告供对齐。"""
 import argparse
 import base64
 import ctypes
@@ -41,7 +41,7 @@ def make_profile(output, tag):
 
 
 def collector_script(output, profile, instance, attempt, duration):
-    # Only start, stop or cancel the known, private instance. The flag file is a signal only.
+    # 只对本次创建并已知名称的私有 WPR 实例执行启动、停止或取消。标志文件仅传达请求。
     values = {
         "dir": output, "profile": str(profile) + "!SimTransferHandoff.Light",
         "instance": instance, "attempt": attempt,
@@ -55,7 +55,8 @@ $prefix=Join-Path $dir $attempt
 $etl=Join-Path $dir 'scheduler.etl'
 $staging=Join-Path ([IO.Path]::GetTempPath()) ($instance+'.etl')
 function Open-Relay($path) {
-    # Truncate an existing caller-owned file; neither create it nor replace its security descriptor.
+    # 截断调用方预建的交接文件。复用同一文件对象和安全描述符，
+    # 避免收集器重新创建带有不同所有者或权限的文件。
     return [IO.File]::Open($path, [IO.FileMode]::Truncate, [IO.FileAccess]::Write, [IO.FileShare]::Read)
 }
 function Write-Relay($path, $value) {
@@ -66,7 +67,7 @@ function Write-Relay($path, $value) {
 $started=$false
 $saved=$false
 try {
-    # Native stderr may contain diagnostics on an otherwise successful command.
+    # 即使命令执行成功，原生程序也可能将诊断文字写入标准错误。此处记录输出，再用实际退出码判定结果。
     $ErrorActionPreference='Continue'
     $startOutput=(& $wpr -start $profile -instancename $instance 2>&1 | Out-String)
     $code=$LASTEXITCODE
@@ -121,7 +122,7 @@ def start_collector(output, profile, instance, seconds, elevated):
     payload = encoded(collector_script(output, profile, instance, attempt, seconds))
     if elevated:
         arguments = "-NoLogo -NoProfile -NonInteractive -EncodedCommand " + payload
-        # The GUI and this coordinator stay in the ordinary caller's session.
+        # GUI 和协调程序都留在普通用户会话中，仅由单独收集器负责需要相应权限的跟踪操作。
         bootstrap = (
             "$ErrorActionPreference='Stop'\n"
             f"$p=Start-Process -FilePath {ps_literal(powershell)} -ArgumentList {ps_literal(arguments)} "
@@ -249,7 +250,8 @@ def run_gui(build, output, seconds):
             if not pid:
                 pid = find_driver(kernel, process.pid)
                 if pid:
-                    driver_handle = kernel.OpenProcess(1, False, pid)  # PROCESS_TERMINATE for own child
+                    # 使用 PROCESS_TERMINATE 权限结束自己启动的子进程。
+                    driver_handle = kernel.OpenProcess(1, False, pid)
             if pid and identity is None:
                 win = main_window(user, enum_proc, pid)
                 if win:

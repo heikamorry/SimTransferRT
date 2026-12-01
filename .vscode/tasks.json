@@ -52,6 +52,22 @@
         "cwd": "${workspaceFolder}"
       },
       "problemMatcher": []
+    },
+    {
+      "label": "Sim RT: refresh C++ navigation",
+      "type": "process",
+      "command": "cmd",
+      "args": [
+        "/d",
+        "/c",
+        "call scripts\\env.cmd && cmake --preset windows-debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON && copy /y build\\windows-debug\\compile_commands.json compile_commands.json"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$msCompile"
+      ]
     }
   ]
 }

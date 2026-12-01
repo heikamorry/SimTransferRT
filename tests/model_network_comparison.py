@@ -1,4 +1,4 @@
-"""Run the existing V2 loopback acceptance case with and without a separate preview GUI."""
+"""使用同一组 V2 回环验收设置分别运行基线和额外开启模型预览的场景，观察预览工作与传输测量是否重叠。"""
 import argparse
 import json
 from pathlib import Path
@@ -26,8 +26,8 @@ def main():
         started = time.monotonic()
         try:
             if label == "concurrent-preview":
-                # The ordinary GUI exits after its requested first-frame screenshot.
-                # Log the overlap so a still-loading model cannot be described as idle.
+                # 普通 GUI 在首帧截图后按要求退出。记录与回环用例的重叠区间，
+                # 避免将仍在加载的模型误记为空闲。
                 gui = subprocess.Popen([args.gui.resolve(), "--model", args.model.resolve(),
                                         "--screenshot", capture], cwd=args.gui.resolve().parent)
             result = run_case(sender, output, label, "1g", seconds=args.seconds)

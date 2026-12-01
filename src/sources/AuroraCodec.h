@@ -15,9 +15,9 @@ enum class HandleStatus : std::uint8_t {
 struct Tool {
     std::uint8_t handle = 0;
     HandleStatus status = HandleStatus::Disabled;
-    std::array<float, 4> quaternion{}; // q0, qx, qy, qz; only meaningful for Valid
+    std::array<float, 4> quaternion{}; // 四元数分量依次为 w、x、y、z，仅 Valid 工具记录提供有效姿态。
     std::array<float, 3> positionMm{};
-    float quality = 0; // vendor metric, not probability/accuracy; 5DOF reports zero
+    float quality = 0; // 厂商定义的质量指标。5 自由度工具报告零，数值不可直接解释为概率或定位精度。
     std::uint32_t portStatus = 0;
     std::uint32_t frameNumber = 0;
     bool transformUsable() const noexcept;
@@ -28,8 +28,7 @@ struct Reply {
     std::uint16_t systemStatus = 0;
 };
 
-// One valid position record from a BX reply. Missing/Disabled records never
-// produce a position.
+// 保存一条 BX 回复中状态为 Valid 的位置。Missing 和 Disabled 记录只反映工具状态，没有可供输出的坐标。
 struct BxPosition {
     std::uint8_t handle = 0;
     std::array<float, 3> positionMm{};
@@ -44,19 +43,16 @@ struct BxScanStats {
     std::uint64_t disabled = 0;
 };
 
-// Strictly parses concatenated standard BX replies (no private header or
-// separators). Throws ProtocolError with the byte offset on truncation, bad
-// CRC, duplicate handle, unsupported status or trailing data. onValid is called
-// once per Valid tool record in frame/tool order; lastReply receives the last
-// frame decoded through decodeBx. checkpoint runs before parsing and at least
-// every 1024 frames, including frames without a Valid position; it may throw to cancel.
+// 按原顺序扫描直接串接的标准 BX 回复，各回复间无私有头或分隔符。遇到截断、CRC 错误、重复句柄、
+// 未知状态或尾部杂字节时，异常带上字节偏移。
+// 每个 Valid 工具按帧序和工具序触发一次 onValid。若传入 lastReply，最后一帧还会用 decodeBx 完整解码。
+// 解析前及每隔最多 1024 帧调用 checkpoint，无有效位置的帧也计数，调用方可在回调中抛出取消异常。
 void scanBxSequence(const std::uint8_t *, std::size_t,
                     const std::function<void(const BxPosition &)> &onValid, BxScanStats &,
                     Reply *lastReply = nullptr, const std::function<void()> &checkpoint = {});
 constexpr std::size_t SingleToolBxSize = 53;
-// Explicit layout for the model-to-BX simulation mapping: one valid tool per
-// reply. Kept separate from encodeBx so millions of frames avoid per-frame
-// vectors; the fixed 53-byte golden sample asserts both produce equal bytes.
+// 模型顶点映射成每条回复一个有效工具。固定 53 字节布局可直接写入输出，避免为大量顶点逐帧创建向量。
+// 参考样本验证它与通用 encodeBx 的结果逐字节一致。
 std::array<std::uint8_t, SingleToolBxSize>
 encodeSingleValidTool(std::uint8_t handle, const std::array<float, 3> &positionMm,
                       std::uint32_t frameNumber, std::uint32_t portStatus = 0x31,
@@ -72,7 +68,7 @@ inline Reply decodeBx(const Bytes &b) {
 Bytes encodeBx(const Reply &);
 Bytes generateSample(std::size_t toolCount, std::uint32_t sourceFrame);
 std::string asciiCommand(const std::string &command, const std::string &parameters = {});
-std::string decodeAsciiReply(const Bytes &); // checks CRC16 and CR; returns body
+std::string decodeAsciiReply(const Bytes &); // 校验末尾回车及 CRC16，返回去掉校验字段和终止符的正文。
 enum class EventKind {
     Bx,
     Error,
@@ -87,7 +83,8 @@ struct StreamEvent {
     std::string text;
 };
 
-// Incremental decoder: length-framed binary can contain CR, with bounded resynchronization.
+// 增量接收任意长度的字节块。二进制 BX 按长度定界，正文中的回车是合法数据。
+// 遇到损坏输入时在受限缓冲区内重新寻找边界。
 class StreamDecoder {
   public:
     void feed(const std::uint8_t *, std::size_t);
@@ -114,4 +111,4 @@ class StreamDecoder {
     void parse();
     void pushEvent(StreamEvent);
 };
-} // namespace rt::aurora
+} // 命名空间 rt::aurora 结束

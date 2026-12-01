@@ -68,6 +68,7 @@ def build_identity(build):
             'compiler_sha256': binary_sha256(compiler), 'build_ninja_sha256': binary_sha256(build / 'build.ninja')}
 
 
+# 核对基线与候选构建的身份后再开展比较，避免两个名称实际指向同一份可执行文件。
 def check_builds(base, candidate):
     source = base['source_at_invocation']
     if source['git_head'] != BASE_SHA or source['git_status'] != '':
@@ -84,6 +85,7 @@ def check_builds(base, candidate):
             raise ValueError(f"候选必须启用 Asio 并使用相同编译设置：{candidate['build_flags']}")
 
 
+# 将每轮收发账本、时序和故障注入结果放入同一行，并核对实际二进制摘要。
 def summarize(case, arm, result, expected_sha, receiver_sha):
     directory = Path(result['directory'])
     s, r, joint, resources = [read_json(directory / f'{name}.json') or {}

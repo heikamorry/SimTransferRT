@@ -1,4 +1,4 @@
-// Opt-in native Windows GUI memory run. The paired sender and receiver use separate processes.
+// 原生 Qt 界面诊断程序，可在同一窗口配对运行发送与接收并长时间采样，同时观察内存、刷新与事件耗时。
 #include "cycle_memory.h"
 #include "core/SamplingClock.h"
 #include "model/PreviewPanel.h"
@@ -26,6 +26,7 @@
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QSurfaceFormat>
+#include <QSysInfo>
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTest>
@@ -39,6 +40,7 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -52,7 +54,7 @@ struct PaintTarget {
     QString name, className, namedParent;
 };
 
-// One outer UpdateRequest. Only non-overlapping, outermost nested Paint calls enter this list.
+// 一次外层 UpdateRequest 可能触发多次嵌套绘制。这里只收集互不重叠的最外层 Paint 区间。
 struct UpdatePaints {
     static constexpr std::size_t limit = 256;
     struct Span {
@@ -120,7 +122,7 @@ struct UpdatePaints {
     }
 };
 
-// Ranges between the actual model viewport's Qt signals may overlap the Paint ranges.
+// 模型视口的 Qt 信号记录真实合成区间，它可能与 Paint 区间重叠。直接相加会重复计时。
 struct ViewportCompose {
     static constexpr std::size_t limit = 32768;
     std::vector<std::pair<qint64, qint64>> spans;
@@ -200,8 +202,8 @@ void testUpdateTiming() {
           "Independent Qt composition timestamps must survive clipping");
 }
 
-// Instrument only the diagnostic GUI driver. A top-level notify may itself dispatch events;
-// nested delivery is included in its enclosing interval, so overlaps never double count.
+// 仅在诊断用 GUI 入口测量事件投递。外层 notify 可能分发嵌套事件，它们的耗时已在外层区间中，
+// 汇总时应避免重复。
 class SoakApplication final : public QApplication {
   public:
     using QApplication::QApplication;
@@ -213,14 +215,14 @@ class SoakApplication final : public QApplication {
         compose_.spans.reserve(ViewportCompose::limit);
         viewportName_ = viewport.objectName();
         connect(&viewport, &QOpenGLWidget::aboutToCompose, this, [this] {
-            if (enabled_.load(std::memory_order_relaxed) && GetCurrentThreadId() == guiTid_)
+            if (enabled_.load(std::memory_order_relaxed) && std::this_thread::get_id() == guiTid_)
                 compose_.begin(rt::monotonicUs());
         }, Qt::DirectConnection);
         connect(&viewport, &QOpenGLWidget::frameSwapped, this, [this] {
-            if (enabled_.load(std::memory_order_relaxed) && GetCurrentThreadId() == guiTid_)
+            if (enabled_.load(std::memory_order_relaxed) && std::this_thread::get_id() == guiTid_)
                 compose_.finish(rt::monotonicUs());
         }, Qt::DirectConnection);
-        // Resolve names once, before the measurement. Index zero covers unnamed/new targets.
+        // 在正式计时前解析对象名称。下标零统一归集未命名或测量期间新增的目标，以免每次事件重复查名。
         paintTargets_.push_back({nullptr, {}, {}, {}});
         auto widgets = window.findChildren<QWidget *>();
         widgets.prepend(&window);
@@ -272,7 +274,7 @@ class SoakApplication final : public QApplication {
 
   protected:
     bool notify(QObject *receiver, QEvent *event) override {
-        if (!enabled_.load(std::memory_order_relaxed) || GetCurrentThreadId() != guiTid_ ||
+        if (!enabled_.load(std::memory_order_relaxed) || std::this_thread::get_id() != guiTid_ ||
             !receiver || !event)
             return QApplication::notify(receiver, event);
         if (inNotify_) {
@@ -292,7 +294,7 @@ class SoakApplication final : public QApplication {
         QScopedValueRollback<bool> scope(inUpdate_, record.mainUpdate);
         if (record.mainUpdate)
             paints_.reset();
-        // notify() may destroy either object. Copy the class name and type before delivery.
+        // notify 执行期间可能销毁目标或事件，派发前先复制后续统计需要的类名和事件类型。
         qstrncpy(record.target, receiver->metaObject()->className(), sizeof(record.target));
         record.start = rt::monotonicUs();
         const bool delivered = QApplication::notify(receiver, event);
@@ -377,7 +379,7 @@ class SoakApplication final : public QApplication {
                            {"events", events}, {"gaps", gaps}};
     }
 
-    const DWORD guiTid_ = GetCurrentThreadId();
+    const std::thread::id guiTid_ = std::this_thread::get_id();
     std::atomic<bool> enabled_{false};
     bool inNotify_ = false;
     bool inUpdate_ = false, inPaint_ = false;
@@ -399,6 +401,7 @@ template <class T> T *control(QWidget &window, const char *name = nullptr) {
 
 QJsonObject reading() {
     const auto memory = cycle_memory::readCurrent();
+#ifdef _WIN32
     const auto process = GetCurrentProcess();
     DWORD handles = 0;
     check(GetProcessHandleCount(process, &handles), "GetProcessHandleCount");
@@ -407,13 +410,21 @@ QJsonObject reading() {
             {"handles", static_cast<qint64>(handles)},
             {"gdiObjects", static_cast<qint64>(GetGuiResources(process, GR_GDIOBJECTS))},
             {"userObjects", static_cast<qint64>(GetGuiResources(process, GR_USEROBJECTS))}};
+#else
+    return {{"rssBytes", qint64(memory.workingSetBytes)}, {"anonymousRssBytes", qint64(memory.privateBytes)}};
+#endif
 }
 
 QJsonObject peak(cycle_memory::Sampler &sampler) {
     const auto result = sampler.finish();
+#ifdef _WIN32
     return {{"workingSetBytes", result.workingSetBytes},
             {"privateBytes", result.privateBytes},
             {"samples", result.samples}};
+#else
+    return {{"rssBytes", qint64(result.workingSetBytes)}, {"anonymousRssBytes", qint64(result.privateBytes)},
+            {"samples", qint64(result.samples)}};
+#endif
 }
 
 class WindowRun : public QObject {
@@ -597,7 +608,7 @@ void testWindowResidency() {
           "window residency must account for every interval exactly once");
 }
 
-// Keep the normal Qt event loop dispatching for the complete measured interval.
+// 在整个观测区间让常规 Qt 事件循环持续分发事件，保留与实际窗口一致的唤醒和刷新路径。
 QJsonObject runLoopback(rt::V2Window &window, int port, int seconds) {
     WindowRun driver(window, port);
     control<QLineEdit>(window, "v2Target")->setText("127.0.0.1");
@@ -637,7 +648,7 @@ QJsonObject runLoopback(rt::V2Window &window, int port, int seconds) {
     QObject::disconnect(pageChange);
     QObject::disconnect(visibilityChange);
     check(start->isEnabled(), "sender exceeded duration and drain deadline");
-    // Export after receiver grace, including during a failed/zero-delivery run.
+    // 等接收端宽限期结束后再导出。即使运行失败或没有交付帧，也保留当轮报告供诊断。
     QTimer::singleShot(300, &loop, &QEventLoop::quit);
     monitor.stop();
     loop.exec();
@@ -650,6 +661,8 @@ QJsonObject runLoopback(rt::V2Window &window, int port, int seconds) {
           "receiver did not stop");
     auto report = window.reportForExport();
     report["test_duration_seconds"] = seconds;
+    report["test_qt_platform"] = QApplication::platformName();
+    report["test_cpu_architecture"] = QSysInfo::currentCpuArchitecture();
     report["test_window_residency"] = residency.json();
     const auto tx = report["sender"].toObject();
     bool passed = tx["finished"].toBool() && tx["error"].toString().isEmpty() &&
@@ -696,7 +709,9 @@ QJsonObject run(rt::V2Window &window, const QString &role, int port, int jointBl
                     {"startedUtc", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
                     {"home", reading()},
                     {"targetSampleIntervalMs", cycle_memory::Peaks::intervalMs}};
-    check(QApplication::platformName() == "windows", "requires the Windows graphics platform");
+    const auto backend = QApplication::platformName();
+    check(backend == "windows" || backend == "xcb" || backend.startsWith("wayland"),
+          "requires a native desktop graphics platform");
     const auto config = window.selectedConfig();
     out["load"] = QJsonObject{{"linkMbps", static_cast<int>(config.linkMbps)},
                               {"ndiHz", static_cast<int>(config.ndiHz)},
@@ -719,7 +734,7 @@ QJsonObject run(rt::V2Window &window, const QString &role, int port, int jointBl
     const int intervalMs = joint ? 10000 : 5000;
     out["activeIntervalMs"] = intervalMs;
     out["active"] = driver.observe(joint ? jointBlocks : (sender ? 5 : 4), intervalMs, receiver);
-    // Keep the peer listening until the independent 25-second sender has finished.
+    // 独立发送器按 25 秒时长运行。接收端保持监听直到它退出，避免测试先行关停而制造丢帧。
     if (!sender)
         QTest::qWait(8000);
     out["firstStop"] = driver.stop(sender, receiver);
@@ -746,7 +761,7 @@ QJsonObject run(rt::V2Window &window, const QString &role, int port, int jointBl
     window.close();
     return out;
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main(int argc, char **argv) {
     rt::model::PreviewPanel::setDefaultSurfaceFormat();
@@ -793,10 +808,9 @@ int main(int argc, char **argv) {
         app.setOrganizationName("SimTransferTests");
         app.setApplicationName("AppMemory");
         QStandardPaths::setTestModeEnabled(true);
-        const auto base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-        check(QDir().mkpath(base), "could not create test directory");
-        QTemporaryDir work(base + "/run-XXXXXX");
+        QTemporaryDir work(QDir::tempPath() + "/simtransfer-run-XXXXXX");
         check(work.isValid(), "could not create private run directory");
+        options.archiveDirectory = work.filePath("v2-runs");
         app.setApplicationName("AppMemory/" + QDir(work.path()).dirName());
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, work.path());

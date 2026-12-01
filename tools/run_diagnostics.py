@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded, isolated Qt CLI UDP diagnostics. Local reports never add wire fields."""
+"""用隔离端口运行有限时长的 Qt 命令行 UDP 诊断。附加的运行证据写在本地报告中。"""
 from __future__ import annotations
 import argparse
 import ctypes
@@ -36,8 +36,8 @@ def write_json(path, value):
     temporary.replace(path)
 
 def free_ports():
-    # Reserve both simultaneously during selection. Bind failures after release
-    # are surfaced; unrelated processes are never killed to claim a port.
+    # 同时绑定两个端口以选出互不冲突的一对。释放后若又发生占用，保留绑定错误，
+    # 不能通过终止其他进程腾出端口。
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
         a.bind(('127.0.0.1', 0)); b.bind(('127.0.0.1', 0))
         return a.getsockname()[1], b.getsockname()[1]
@@ -69,7 +69,7 @@ def cpu_seconds(process):
     return ((kernel.high << 32) + kernel.low + (user.high << 32) + user.low) / 1e7
 
 def memory_bytes(process):
-    """Windows process counters; private bytes are committed private memory, not RSS."""
+    """读取 Windows 进程内存计数。private bytes 表示已提交的私有内存，驻留的工作集另有指标。"""
     if os.name != 'nt':
         return {'available': False, 'error': 'unsupported platform (Windows counters only)'}
     class ProcessMemoryCountersEx(ctypes.Structure):
@@ -94,7 +94,7 @@ def memory_bytes(process):
 
 
 class BoundedMemorySampler:
-    """One-second external observations, constant storage; never a leak verdict."""
+    """每秒从外部观测进程并以固定空间汇总。结果描述占用趋势，单次高值不足以认定泄漏。"""
     def __init__(self, start, interval=1.0):
         self.start, self.interval = start, interval
         self.processes, self.next_due = {}, {}
@@ -112,7 +112,7 @@ class BoundedMemorySampler:
         try:
             observation = memory_bytes(process)
         except Exception as exc:
-            # Optional telemetry must never prevent owned-process cleanup.
+            # 可选遥测发生错误时仍须回收本次启动的进程。
             observation = {'available': False, 'error': type(exc).__name__ + ': ' + str(exc)}
         if not observation.get('available'):
             entry['failed_samples'] += 1
@@ -183,6 +183,7 @@ def _manifest_ids(ranges):
     return result
 
 
+# 用发送端提交清单对照接收端完成、过期及仍在途的记录，同时检查双方是否确属同一次运行。
 def reconcile(sender, receiver):
     stats = sender.get('stats', {})
     built = stats.get('built', 0)
@@ -267,7 +268,7 @@ def _counter(value):
 
 
 def realtime_acceptance(name, sender):
-    """Add strict evidence gates without changing the historical timing flag."""
+    """在保留历史时序字段含义的同时，对严格时序验收另行检查其所需的样本与观测证据。"""
     stats = sender.get('stats', {})
     timing = sender.get('timing', {})
     deviation = timing.get('abs_interval_minus_20000us', {}) if isinstance(timing, dict) else {}
@@ -298,7 +299,7 @@ def realtime_acceptance(name, sender):
     if _counter(stats.get('built')) and _counter(stats.get('initialFinishedFrames')):
         if stats['initialFinishedFrames'] != stats['built']:
             initial_failures.append('initialFinishedFrames must cover every built frame')
-    # Deliberate drop scenarios exercise recovery, so fully submitted is not their target.
+    # 主动丢包场景的目的在于检验恢复过程，不能把所有首发均提交成功当作这类用例的目标。
     if name not in ('B64', 'B1', 'C'):
         if not _counter(stats.get('initialFullySubmittedFrames')):
             initial_missing.append('stats.initialFullySubmittedFrames')
@@ -341,7 +342,7 @@ def realtime_acceptance(name, sender):
 
 
 def acceptance(name, sender, receiver, frames_requested, run_id, *, legacy_sender=False, legacy_receiver=False):
-    """Keep operational correctness, receiver evidence and timing independently visible."""
+    """分别给出运行功能、接收端证据与时序的结论，使一次时序超限不会遮住其余测量。"""
     stats = sender.get('stats', {})
     functional_failures = []
     if stats.get('built') != frames_requested or frames_requested <= 0:
@@ -365,7 +366,7 @@ def acceptance(name, sender, receiver, frames_requested, run_id, *, legacy_sende
               'timing_metrics_unavailable': missing_timing}
     result.update(realtime_acceptance(name, sender))
     if name in ('A0-closed', 'A0-drain'):
-        # A successful sender-only/drain run says nothing about protocol delivery.
+        # 只有发送端或丢弃式接收运行成功，尚不足以证明协议交付成功。
         result.update(functional_target_pass=None,
                       functional_note='not evaluated: this mode has no end-to-end verification',
                       sender_inventory_pass=not functional_failures,
@@ -458,8 +459,8 @@ def run_case(args, suite_dir, name, seconds, ordinal):
         receiver_command += ['--run-id', run_id, '--ready-file', str(out / 'receiver-ready.json'),
                              '--status-file', str(out / 'receiver-status.json')]
     if mode == 'drain':
-        # Original receiver had no discard mode. Use the new discard implementation
-        # in both comparisons and record its separate hash in environment.json.
+        # 原接收器没有纯丢弃模式，因此两次对比都采用新实现的丢弃路径，
+        # 并在 environment.json 单独记录其摘要。
         receiver_command[1] = str(ROOT / 'tools' / 'udp_feedback_stub.py')
         if args.legacy_receiver:
             receiver_command += ['--run-id', run_id, '--ready-file', str(out / 'receiver-ready.json'),
@@ -520,16 +521,16 @@ def run_case(args, suite_dir, name, seconds, ordinal):
                 nacks = status.get('nack_packets', status.get('stats', {}).get('nack_packets', 0))
                 if complete > last_complete:
                     last_complete, last_progress, last_nacks = complete, time.monotonic(), nacks
-                # Intentional permanent loss expects no completions. Other full modes
-                # stop only on sustained stagnation plus growing feedback, not one slow frame.
+                # 永久丢包用例预期没有完成帧。
+                # 其他完整接收用例要同时出现持续无进展与反馈增长才提前结束，避免把偶发慢帧误判为停滞。
                 if name not in ('C', 'A0-closed', 'A0-drain') and time.monotonic() - last_progress > 5 and nacks - last_nacks > 1000:
                     raise RuntimeError('bounded guard: completions stalled >5s with increasing NACKs')
                 time.sleep(0.05)
             configuration['sender_cpu_seconds'] = cpu_seconds(sender)
             configuration['sender_exit_code'] = sender.returncode
             if receiver and not managed_receiver:
-                # Original scripts may not preserve reports on SIGBREAK. Keep their
-                # finite baseline-only lifetime explicit instead of assuming support.
+                # 旧工具在 SIGBREAK 后可能无法保存报告，因此明确设定其基线运行时长，
+                # 不依赖信号触发导出。
                 receiver.wait(timeout=max(5, seconds + 5 - (time.monotonic() - begin)))
         except (Exception, KeyboardInterrupt) as exc:
             failure = f'{type(exc).__name__}: {exc}'
@@ -541,12 +542,11 @@ def run_case(args, suite_dir, name, seconds, ordinal):
                 if stop_owned(sender): forced.append('sender')
             except Exception as exc:
                 cleanup_errors.append('sender cleanup: ' + repr(exc))
-            # Receiver is always last; preserve its bounded pending feedback when possible.
+            # 最后停止接收器，尽可能为其尚未完成的有界反馈保留处理机会。
             try:
                 if receiver and receiver.poll() is None:
                     if managed_receiver:
-                        # Startup and scheduling delays must not consume the receive
-                        # window. The sender has stopped sampling and drained first.
+                        # 从发送端停止采样并排空后再给接收宽限期，进程启动和调度开销不会挤占这个窗口。
                         time.sleep(2)
                         memory.sample('receiver', receiver, time.monotonic(), force=True)
                         if stop_owned(receiver): forced.append('receiver')
@@ -638,8 +638,9 @@ def main():
         results.append(run_case(args, suite_dir, name, seconds, index))
         write_suite_summary(suite_dir, results)
         if (results[-1].get('failure') or '').startswith('KeyboardInterrupt:'):
-            break  # User cancellation stops the suite after owned-process cleanup.
-    # Nonzero exposes missed acceptance targets; reports are still complete.
+            # 用户取消时先清理本次启动的进程，再退出整个测试组。验收未达标时返回非零，
+            # 已生成的各项报告仍可检查。
+            break
     return 0 if all(case_passed(result) for result in results) else 1
 
 if __name__ == '__main__':

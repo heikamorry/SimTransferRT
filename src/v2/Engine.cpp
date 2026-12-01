@@ -11,19 +11,26 @@ namespace {
 std::uint64_t absDiff(std::uint64_t a, std::uint64_t b) {
     return a > b ? a - b : b - a;
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 先对原始业务负载计算整帧 CRC，再按分片下标把帧编码为可发送的 DATA 报文。
 EncodedPayload::EncodedPayload(const Frame &f) : byteSize(f.bytes.size()), crc(rt::crc32(f.bytes)) {
     const auto count = f.fragmentCount();
+    // reserve 只预留 count 个元素的容量。每次 push_back 才增加一个元素。
+    // 循环结束后 packets.size() 等于实际分片数。
     packets.reserve(count);
+    // 例如 1 MiB 负载包含 730 个满片和一个 296 字节尾片，因此这里只编码 731 个报文。
     for (std::uint16_t i = 0; i < count; ++i)
         packets.push_back(encodeData(f, i));
 }
 
+// 复制指定分片的模板，在副本上更新帧身份或重传标志。队列中其他发送动作仍可安全复用原模板。
 Datagram PreparedFrame::packet(std::uint16_t index, bool retry) const {
     auto d = payload->packets.at(index);
     if (stamp)
         stamp->apply(d);
+    // 将第 8 个字节（下标 7）的最低位置 1，表示重传。标志属于 CRC 的覆盖范围，
+    // 改写后必须重新计算本包的校验值。
     if (retry) {
         d.bytes[7] |= 1;
         rt::writeLe32(d.bytes.data() + d.size - 4, rt::crc32(d.bytes.data(), d.size - 4));
@@ -31,6 +38,8 @@ Datagram PreparedFrame::packet(std::uint16_t index, bool retry) const {
     return d;
 }
 
+// planned 和 sampled 记录计划与实际采样打点，均以主机微秒表示。协议时间戳取自 frame，设备计数另存，
+// 便于区分它们的来源。
 PreparedPtr prepareFrame(Frame frame, std::uint64_t planned, std::uint64_t sampled,
                          std::uint64_t ready, std::uint64_t sourceCounter) {
     auto p = std::make_shared<PreparedFrame>();
@@ -42,6 +51,8 @@ PreparedPtr prepareFrame(Frame frame, std::uint64_t planned, std::uint64_t sampl
     p->readyUs = ready;
     p->sourceCounter = sourceCounter;
     p->payload = std::make_shared<const EncodedPayload>(frame);
+    // ready 为零表示调用方尚未打就绪时间戳。此处在 EncodedPayload 编码完成后读钟，
+    // 耗时包含分片和 CRC 计算。
     if (!p->readyUs)
         p->readyUs = rt::monotonicUs();
     return p;
@@ -52,6 +63,7 @@ StaticEpPayload::StaticEpPayload(Bytes data) {
     payload_ = std::make_shared<const EncodedPayload>(base);
 }
 
+// 静态 EP 负载沿用同一组分片，每次采样只生成本帧的身份信息及 CRC 修正量。
 PreparedPtr StaticEpPayload::sample(std::uint32_t id, std::uint64_t planned,
                                     std::uint64_t sampled) const {
     auto p = std::make_shared<PreparedFrame>();
@@ -95,7 +107,7 @@ void Engine::cancel(Slot &s, bool stopping) {
     const bool pending = inFlight_ && inFlight_->slot.get() == &s;
     const bool original = pending && !inFlight_->retry && !inFlight_->duplicate;
     const auto left = s.p->payload->packets.size() - s.next - (original ? 1 : 0);
-    // An evicted last fragment can still complete through the transport-owned buffer.
+    // 即使该帧已退出缓存，已经交给传输层的最后一片仍可能成功。剩余未发数需扣除这个在途首发。
     if (!s.finalized && (stopping || !original || left)) {
         ++m.initialIncomplete;
         if (stopping)
@@ -119,6 +131,7 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
         throw std::invalid_argument("invalid prepared V2 frame");
     const auto id = p->moduleId - 1;
     auto &cache = caches_[id];
+    // 每个模块只缓存最近接纳的四帧。淘汰帧时也从全局补发队列撤去对它的请求，避免补发已经失效的分片。
     if (cache.size() == 4) {
         auto old = cache.front();
         cancel(*old, false);
@@ -153,8 +166,8 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
         event.admissionPacingDueUs = (allowedTick_ + rate_ - 1) / rate_;
         event.previousAtSubmit = previousDispatch_;
         slot->countsAtSubmit = dispatchCounts_;
-        // The selector only considers the oldest unfinished slot in each module.
-        // Capture those two competitors before inserting this frame.
+        // 调度器只在每个模块最老的未完成帧之间选择。在插入新帧之前记录这两个候选者，
+        // 供稍后还原其竞争情况。
         for (std::size_t i = 0; i < caches_.size(); ++i) {
             for (const auto &candidate : caches_[i]) {
                 if (candidate->finalized && !candidate->duplicatePending)
@@ -176,6 +189,7 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
     stats_[id].cacheHighWater = std::max<std::uint64_t>(stats_[id].cacheHighWater, cache.size());
 }
 
+// STATUS 不能分片。负载超限或待发队列已满时记为丢弃，只有被接纳的快照才消耗新序号。
 bool Engine::submitStatus(Bytes payload, std::uint64_t when) {
     if (payload.size() > 1444 || statuses_.size() >= 64) {
         ++statusDropped_;
@@ -191,6 +205,8 @@ bool Engine::submitStatus(Bytes payload, std::uint64_t when) {
     return true;
 }
 
+// 按模块号和帧号找到原分片缓存，再核对请求下标。已在补发队列中的下标只计重复请求，
+// 避免同一缺片挤占队列。
 void Engine::feedback(const std::uint8_t *p, std::size_t n, std::uint64_t now) {
     try {
         const auto nack = decodeNack(p, n);
@@ -237,8 +253,7 @@ void Engine::feedback(const std::uint8_t *p, std::size_t n, std::uint64_t now) {
 void Engine::setEffectiveMbps(unsigned rate, std::uint64_t now) {
     if (!rate || rate == rate_)
         return;
-    // Preserve absolute original plan across budget changes; don't silently reset a missed
-    // deadline.
+    // 速率预算改变时保留首发的绝对计划时刻，否则已经错过的截止时间会被重新起算，报告将低估迟延。
     allowedTick_ = ((allowedTick_ + rate_ - 1) / rate_) * rate;
     originalTick_ = ((originalTick_ + rate_ - 1) / rate_) * rate;
     rate_ = rate;
@@ -261,12 +276,14 @@ bool Engine::pendingInitial() const {
 
 std::uint64_t Engine::nextDueUs() const {
     if (inFlight_)
-        return 0; // Poll the outstanding completion on the next scheduler turn.
+        return 0; // 已有在途报文时，下一次调度优先轮询完成事件。
     if (statuses_.empty() && !pendingInitial() && retries_.empty())
         return UINT64_MAX;
     return (allowedTick_ + rate_ - 1) / rate_;
 }
 
+// 帧的首发只结算一次。所有分片都成功后才进入已提交账本，截止时间则从实际采样打点起算，
+// NDI 为 15 毫秒，EP 为 18 毫秒。
 void Engine::finalize(Slot &s, std::uint64_t end) {
     if (s.finalized)
         return;
@@ -332,7 +349,7 @@ void Engine::finishFragmentSpan(Slot &slot) {
     auto &span = *slot.fragmentTrace;
     span.endUs = span.fragments.back().endUs;
     span.complete = slot.successful == slot.p->payload->packets.size();
-    // TimingHistogram counts values strictly above its limit. Include exactly 18 ms.
+    // 直方图只把严格超过阈值的样本计入超限，这里需把恰好 18 毫秒的样本也计入。
     fragmentSpanHistograms_[span.moduleId - 1].add(span.spanUs(), 17999);
     if (span.callCount)
         span.afterLastCallUs = span.endUs - slot.lastCallEndUs;
@@ -343,8 +360,7 @@ void Engine::finishFragmentSpan(Slot &slot) {
                         fragmentCounts_.status - atFirst.status,
                         fragmentCounts_.retry - atFirst.retry,
                         fragmentCounts_.duplicate - atFirst.duplicate};
-    // Counts are updated after each dispatch. Remove this frame's originals
-    // up to, but excluding, the current (last) dispatch.
+    // 调度计数在发送后更新。扣掉本帧此前的首发次数时，应排除当前正在结算的最后一次。
     auto &sameModule = span.moduleId == NdiModule ? span.intervening.ndi : span.intervening.ep;
     sameModule -= span.fragments.size() - 1;
 
@@ -371,8 +387,7 @@ void Engine::finishFragmentSpan(Slot &slot) {
     worstNdiWait_ = slot.finishedSpan;
     worstNdiWaitEp_.reset();
     pendingNdiWaitEp_.reset();
-    // A cached EP frame may finish on either side of this NDI dispatch. Only
-    // intervals already observed can establish an overlap with NDI's wait.
+    // EP 帧可能早于或晚于本次 NDI 调度完成。只有两侧已经观测到的时间区间才能用来判断它们是否重叠。
     std::uint64_t longestOverlap = 0;
     for (const auto &ep : caches_[EpModule - 1]) {
         const auto *observed = ep->finishedSpan ? ep->finishedSpan.get() : ep->fragmentTrace.get();
@@ -423,7 +438,7 @@ void Engine::recordEvent(const PacketEvent &event) {
     if (event.scoreUs <= worst_[lowestPacketEvent_].scoreUs)
         return;
     worst_[lowestPacketEvent_] = event;
-    // Replace in place and keep the first equal minimum for the next replacement.
+    // 原位替换当前最小样本，多个值相等时保留第一个最小项的位置，供下一次替换使用。
     const auto lowest =
         std::min_element(worst_.begin(), worst_.end(), [](const auto &a, const auto &b) {
             return a.scoreUs < b.scoreUs;
@@ -431,6 +446,8 @@ void Engine::recordEvent(const PacketEvent &event) {
     lowestPacketEvent_ = static_cast<std::size_t>(lowest - worst_.begin());
 }
 
+// 这条例外规则只检查尚未首发的单包 NDI。EP 已有至少两片成功首发且本帧还未让行时，
+// 才估算插入该包后两者的剩余时间。
 bool Engine::canServeNdiAtEpBoundary(const Slot &ndi, const Slot &ep, std::uint64_t now) const {
     if (ep.yieldedToNdi || ep.next < 2 || ep.successful != ep.next || ndi.next ||
         ndi.p->payload->packets.size() != 1 || config_.faults.any())
@@ -438,13 +455,11 @@ bool Engine::canServeNdiAtEpBoundary(const Slot &ndi, const Slot &ep, std::uint6
     const auto ndiDeadline = ndi.p->sampleUs + 15000;
     if (now >= ndiDeadline || now <= ep.firstAttemptUs)
         return false;
-    // A newer planned sample must not advance the unfinished EP's original
-    // global timeline. Wait for an eligible packet boundary on that timeline.
+    // 较新的采样计划不能提前仍在发送的 EP 首发时间线，应等到这条时间线上允许切换的包边界再调度。
     if (originalTick_ / rate_ < ndi.p->plannedSampleUs)
         return false;
 
-    // One estimate covers the whole observed prefix; the other accounts for
-    // the most recent service interval, including the previous transport call.
+    // 一个估计使用已发送前缀的整体耗时，另一个取最近一次服务间隔，后者也包含上次传输调用的耗时。
     const auto averageUs = (now - ep.firstAttemptUs + ep.next - 1) / ep.next;
     const auto recentUs = now - lastStart_[EpModule - 1];
     const auto serviceUs = std::max<std::uint64_t>(averageUs, recentUs);
@@ -456,16 +471,15 @@ bool Engine::canServeNdiAtEpBoundary(const Slot &ndi, const Slot &ep, std::uint6
         return false;
     const auto epDeadline = ep.p->sampleUs + 18000;
     if (now >= epDeadline)
-        return true; // Only NDI can still meet its deadline.
+        return true; // 按剩余预算判断，此时只有 NDI 仍有机会赶上自己的截止时间。
 
     const auto &payload = *ep.p->payload;
     if (ep.next >= payload.packets.size())
-        return false; // duplicate tail, no EP stream left to protect
+        return false; // 此时只剩注入的重复尾片，无需再为 EP 首发保留时间。
     const auto remaining = payload.packets.size() - ep.next;
     const auto remainingBytes = payload.byteSize - ep.next * rt::PayloadStep;
     const auto epWireUs = wireUs(remainingBytes + remaining * (rt::Overhead + 66));
-    // Keep one millisecond of EP margin in addition to the single NDI service
-    // budget. Use the slower of observed service and the active wire budget.
+    // 除一个 NDI 包的服务预算外，再为 EP 预留一毫秒。服务耗时取实测值和当前链路预算中较慢的一项。
     constexpr std::uint64_t marginUs = 1000;
     const auto available = epDeadline - now;
     if (available <= marginUs || ndiCost > available - marginUs)
@@ -484,6 +498,7 @@ bool Engine::step(std::uint64_t now, const SendFunction &send,
         clock, false);
 }
 
+// 引擎同时只追踪一个在途调度。旧提交尚无结果时保留原状态，本轮先等待完成，避免同一下标再次提交。
 bool Engine::stepTransport(std::uint64_t now, IUdpTransport &transport,
                            const std::function<std::uint64_t()> &clock) {
     if (inFlight_ && !pollSend(transport, clock))
@@ -516,7 +531,7 @@ bool Engine::stepInternal(
     std::uint64_t now,
     const std::function<SendDisposition(const std::uint8_t *, std::size_t)> &send,
     const std::function<std::uint64_t()> &clock, bool allowDefer) {
-    // Selection below already tests whether any packet is pending.
+    // 先检查链路节拍是否到期。后面的选包过程同时判断是否有待发工作，避免重复扫描队列。
     const auto adjusted = (allowedTick_ + rate_ - 1) / rate_;
     if (now < adjusted)
         return false;
@@ -527,12 +542,14 @@ bool Engine::stepInternal(
     bool duplicate = false;
     std::uint64_t requested = 0;
     std::uint64_t anchor = now;
+    // 先检查待发状态，其次比较两模块最老的未完成首发帧的截止时刻。两路都没有首发工作时，
+    // 再取排队的补发请求。
     if (!statuses_.empty()) {
         status = true;
         anchor = statuses_.front().confirmedUs;
     } else {
         std::uint64_t earliest = UINT64_MAX;
-        // The cache owns this head throughout selection on the sender thread.
+        // 各模块的队首候选在本轮选择期间都由缓存持有，且只有当前发送线程会修改它们。
         const std::shared_ptr<Slot> *ndiHead = nullptr;
         for (auto &cache : caches_)
             for (auto &s : cache)
@@ -569,10 +586,10 @@ bool Engine::stepInternal(
             requested = r.requestedUs;
             anchor = requested;
             const auto cost = (selected->p->payload->packets[index].size + 66) * 8ULL;
-            // Retries may not occupy the next known source's initial opportunity.
+            // 已知下一次采样时刻时，应保留它的首发机会，避免被补发占用。
             for (const auto due : nextSample_) {
-                // Reserve the upcoming sample boundary. Once due, the source may
-                // be blocked in a device read. Ready frames win on the next step.
+                // 保护即将到来的采样边界。到点后采集线程可能仍阻塞在设备读取中，
+                // 下轮优先处理已经就绪的帧。
                 if (due > now && now + (cost + rate_ - 1) / rate_ >= due)
                     return false;
             }
@@ -582,7 +599,7 @@ bool Engine::stepInternal(
     if (selected && selected->firstDispatch && !selected->next && !retry && !duplicate)
         selected->firstDispatch->selectedUs = clock();
     Datagram packet = status ? statuses_.front().packet : selected->p->packet(index, retry);
-    // Status and retries may delay DATA, but never move the retained initial plan forward.
+    // 状态包或补发可能推迟 DATA，但首发的原计划时刻须保留，以便度量真实迟延。
     const auto original =
         (status || retry) ? anchor * rate_ : std::max(originalTick_, anchor * rate_);
     const auto plan = (original + rate_ - 1) / rate_;
@@ -602,20 +619,22 @@ bool Engine::stepInternal(
         if (traceOriginal)
             callStart = clock();
         disposition = send(packet.bytes.data(), packet.size);
+        // 背压表示本次没有接纳报文。在支持延后提交的路径上直接返回，保留队列位置与节拍，让下轮再试。
         if (disposition == SendDisposition::Backpressure && allowDefer)
             return false;
     }
     const auto end = disposition == SendDisposition::Pending ? 0 : clock();
-    // Immediate success/failure already has its return stamp. Only a traced, pending
-    // original needs another clock read before its completion handler can be polled.
+    // 同步成功或失败已经有返回时刻。仅在开启跟踪且首发仍在途时额外读钟，区分提交耗时和等待完成的耗时。
     const auto submitReturn =
         traceOriginal && disposition == SendDisposition::Pending ? clock() : end;
+    // 报文字节数已包含应用头和 CRC，再加 66 字节的线路开销并换算为位。以速率为分母推进节拍，
+    // 可保留亚微秒余量。
     const auto cost = (packet.size + 66) * 8ULL;
     if (!status && !retry)
         originalTick_ = original + cost;
-    // At most one datagram of catch-up credit. Long stalls cannot release an entire frame burst.
+    // 调度迟到最多积攒一个报文的发送额度，避免长时间停顿后把整帧压成一阵突发。
     const auto actual = start * rate_;
-    const auto floor = actual > cost ? actual - cost : 0;
+    const std::uint64_t floor = actual > cost ? actual - cost : 0;
     allowedTick_ = std::max(allowedTick_, floor) + cost;
     if (retry)
         retries_.pop_front();
@@ -650,7 +669,7 @@ void Engine::finishDispatch(const Dispatch &dispatch, bool success, std::uint64_
                    end,
                    success};
         if (module == NdiModule) {
-            // Retries can refer to a frame whose original trace is already finalized.
+            // 补发可能引用首发跟踪早已结束的帧，因此不能覆盖原有首发记录。
             const auto *span = selected->fragmentTrace ? selected->fragmentTrace.get()
                                                        : selected->finishedSpan.get();
             if (span) {
@@ -664,8 +683,7 @@ void Engine::finishDispatch(const Dispatch &dispatch, bool success, std::uint64_
             current.submitReturnUs = submitReturn;
         }
     }
-    // Consume the exact interval already passed to each histogram. On ties
-    // retain the first pair, including a valid first observation of zero.
+    // 最差间隔使用刚送入直方图的同一段时间。并列时保留先出现的一对，即使首个有效间隔为零。
     auto retainGap = [&](unsigned scope, std::uint64_t gap, std::uint64_t expected,
                          std::uint64_t deviation) {
         auto &worst = worstPacketGaps_[scope];
@@ -701,8 +719,8 @@ void Engine::finishDispatch(const Dispatch &dispatch, bool success, std::uint64_
         lastGlobalStart_ = start;
         lastGlobalPlan_ = plan;
         if (config_.fragmentTrace) {
-            // Keep the preceding EP frame across cache eviction until its next actual gap is known.
-            // Consecutive fragments of the same frame do not acquire a shared reference.
+            // 暂时保留上一 EP 帧，直到观察到它和后继包的实际间隔。
+            // 当前帧的连续分片无需重复取得共享引用。
             if (module == EpModule && !retry && !duplicate && selected.get() != lastEpDataSlot_.get() &&
                 globalGapViolationPairs_.size() < MaxGlobalGapViolationPairs)
                 lastEpDataSlot_ = selected;
@@ -800,8 +818,7 @@ void Engine::finishDispatch(const Dispatch &dispatch, bool success, std::uint64_
             ++fragmentCounts_.ep;
     }
     if (config_.handoffTrace) {
-        // Count attempted dispatches, including fault-injected drops. An injected
-        // duplicate counts as DATA for its module, and retries have their own counter.
+        // 计数口径是尝试调度的次数，包含注入丢弃。注入的重复包归入对应模块 DATA，补发使用单独计数器。
         if (status)
             ++dispatchCounts_.status;
         else if (retry)
@@ -872,4 +889,4 @@ EngineSnapshot Engine::snapshot() const {
     s.initialDeadlineEvents = initialDeadlineEvents_;
     return s;
 }
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

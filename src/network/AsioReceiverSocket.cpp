@@ -66,6 +66,7 @@ AsioReceiverSocket::AsioReceiverSocket(std::uint32_t bindIp, std::uint16_t port)
 
 AsioReceiverSocket::~AsioReceiverSocket() = default;
 
+// 在“有报文可读”和“接收器的下一个定时截止”之间等待先发生者，保证空闲时也能检查缺片或过期。
 void AsioReceiverSocket::waitReadable(std::uint64_t deadlineUs) {
     const auto now = monotonicUs();
     if (now >= deadlineUs)
@@ -99,6 +100,12 @@ void AsioReceiverSocket::waitReadable(std::uint64_t deadlineUs) {
     if (::select(0, &ready, nullptr, nullptr, &timeout) == SOCKET_ERROR &&
         WSAGetLastError() != WSAEINTR)
         throw std::system_error(WSAGetLastError(), std::system_category(), "select");
+#elif defined(__linux__)
+    pollfd ready{fd, POLLIN, 0};
+    const timespec timeout{static_cast<time_t>(remaining / 1000000),
+                           static_cast<long>((remaining % 1000000) * 1000)};
+    if (::ppoll(&ready, 1, &timeout, nullptr) < 0 && errno != EINTR)
+        throw std::system_error(errno, std::generic_category(), "ppoll");
 #else
     pollfd ready{fd, POLLIN, 0};
     if (::poll(&ready, 1, static_cast<int>((remaining + 999) / 1000)) < 0 && errno != EINTR)
@@ -128,9 +135,8 @@ int AsioReceiverSocket::read(std::uint8_t *data, std::size_t capacity, std::uint
         ec == boost::asio::error::interrupted)
         return -1;
     if (ec == boost::asio::error::message_size) {
-        // Winsock copied the prefix and discarded the remainder. Preserve the
-        // oversized length so the protocol decoder rejects this packet without
-        // stopping the receiver. Callers reserve MaxDatagram + 1 bytes.
+        // Winsock 对超长 UDP 报文只保留前缀。调用方为 MaxDatagram 多留一个字节，
+        // 这里把超限长度交给协议层拒绝，接收循环可以继续处理下一包。
         size = capacity;
     } else if (ec) {
         throw boost::system::system_error(ec, "UDP receive_from");
@@ -147,4 +153,4 @@ bool AsioReceiverSocket::sendFeedback(const Datagram &packet, std::uint32_t ip,
                                          {address_v4(ip), port}, 0, ec);
     return !ec && size == packet.size;
 }
-} // namespace rt
+} // 命名空间 rt 结束

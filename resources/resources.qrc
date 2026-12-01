@@ -1,5 +1,6 @@
 <RCC>
   <qresource prefix="/"><file>styles/light.qss</file></qresource>
+  <!-- 按固定资源路径嵌入各尺寸图标与控件箭头，样式表和窗口图标均可直接从程序内部加载。 -->
   <qresource prefix="/icons">
     <file alias="app.ico">app.ico</file>
     <file alias="app-16.png">icons/app-16.png</file>

@@ -12,6 +12,7 @@ $exe = Join-Path $packageDir 'bin\SimTransfer.exe'
 $screenshot = Join-Path $evidenceDir 'packaged-surface.png'
 $loaded = @{}
 
+# 从临时工作目录启动安装包内的可执行文件，验证运行依赖和模型资源确实随包可用。
 function Test-Launch([string] $Arguments) {
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $exe
@@ -67,11 +68,11 @@ try {
         modelScreenshotExitCode = 0
         observedModelAndQtLibraries = @($loaded.Values | Sort-Object)
     } | ConvertTo-Json -Depth 3
-    # JSON must not carry a BOM: strict readers reject the first byte.
+    # 以不带 BOM 的 UTF-8 写出 JSON，兼容对首字节严格校验的读取器。
     [IO.File]::WriteAllText((Join-Path $evidenceDir 'deployment.json'), $json,
         (New-Object Text.UTF8Encoding($false)))
 } finally {
-    # This directory was created empty for this run. Preserve any unexpected contents.
+    # 该目录为本次运行新建，清理前检查其内容，意外出现的文件予以保留。
     if ([IO.Directory]::Exists($work) -and ![IO.Directory]::GetFileSystemEntries($work).Length) {
         [IO.Directory]::Delete($work)
     }

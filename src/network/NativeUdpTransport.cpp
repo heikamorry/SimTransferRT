@@ -65,8 +65,9 @@ bool wouldBlock() {
     return errno == EAGAIN || errno == EWOULDBLOCK;
 #endif
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 打开发送和反馈共用的非阻塞套接字，设置 IPv4 禁止分片，并绑定命令端口以便接收方定向回复。
 void NativeUdpTransport::open(const StreamConfig &c) {
 #ifdef _WIN32
     WSADATA d{};
@@ -131,6 +132,7 @@ void NativeUdpTransport::open(const StreamConfig &c) {
 #else
     socklen_t len = sizeof(local);
 #endif
+    // 请求端口为零时由系统分配端口。这里回读实际端口和内核缓冲区大小，用于后续诊断。
     if (getsockname(p_->fd, reinterpret_cast<sockaddr *>(&local), &len))
         throw std::runtime_error(socketError());
     p_->port = ntohs(local.sin_port);
@@ -156,6 +158,7 @@ bool NativeUdpTransport::send(const std::uint8_t *bytes, std::size_t n) {
     return submitDatagram(bytes, n, 0) == SendDisposition::Complete;
 }
 
+// 单次提交区分整包成功、暂时无发送空间和真正的系统错误，调度器据此决定是否需要重试提交。
 SendDisposition NativeUdpTransport::submitDatagram(const std::uint8_t *bytes, std::size_t n,
                                                    std::uint64_t) {
     if (n > MaxDatagram) {
@@ -212,4 +215,4 @@ bool NativeUdpTransport::dfEnabled() const {
 std::string NativeUdpTransport::lastError() const {
     return p_->error;
 }
-} // namespace rt
+} // 命名空间 rt 结束

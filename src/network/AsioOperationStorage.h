@@ -5,8 +5,8 @@
 #include <memory_resource>
 
 namespace rt {
-// The transport owner initiates and polls on one thread. Its usual single
-// outstanding send can reuse this block; overlapping operations keep working.
+// 传输对象在同一线程发起并轮询操作。常见的单个在途发送可复用预留内存。块已占用、
+// 大小或对齐不合适时交给上游分配器。
 class AsioOperationStorage final : public std::pmr::memory_resource {
   public:
     OperationStorageStats stats() const noexcept {
@@ -44,4 +44,4 @@ class AsioOperationStorage final : public std::pmr::memory_resource {
     bool inUse_ = false;
     OperationStorageStats stats_{true, 0, 0};
 };
-} // namespace rt
+} // 命名空间 rt 结束

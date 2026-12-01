@@ -23,6 +23,7 @@ std::uint64_t monotonicUs() noexcept {
     LARGE_INTEGER n{};
     QueryPerformanceCounter(&n);
     const auto ticks = static_cast<std::uint64_t>(n.QuadPart);
+    // 先将整秒和余数分开换算，避免把运行以来的全部计数直接乘一百万。
     return (ticks / frequency) * 1000000u + (ticks % frequency) * 1000000u / frequency;
 #else
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -36,8 +37,8 @@ void waitBrieflyUntil(std::uint64_t deadline) {
     if (deadline <= now)
         return;
     const auto wait = deadline - now;
-    // Long waits yield the CPU. Short sub-100us waits spin on this dedicated worker only.
-    // This is best-effort user-space pacing, NOT a hard real-time guarantee.
+    // 剩余时间超过 180 微秒时先让出 CPU，预留约 80 微秒给末段校时。专用线程随后反复读钟直到截止。
+    // 操作系统仍可能延迟唤醒，所以最终误差要用实际采样时刻衡量。
     if (wait > 180) {
 #ifdef _WIN32
         struct TimerHandle {
@@ -68,4 +69,4 @@ void waitBrieflyUntil(std::uint64_t deadline) {
 #endif
     }
 }
-} // namespace rt
+} // 命名空间 rt 结束

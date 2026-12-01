@@ -15,6 +15,7 @@ class V2ReceiverTests(unittest.TestCase):
         self.assertEqual(crc16(b'123456789'), 0xbb3d)
         self.assertEqual(crc16(b'OKAY'), 0xa896)
 
+    # 把未完成帧以乱序送入，再推进窗口。淘汰应依据环形帧号的先后，而非对象插入先后。
     def test_reorder_evicts_oldest_frame_number_including_wrap(self):
         for newest in (6, 1):
             with self.subTest(newest=newest):
@@ -24,7 +25,7 @@ class V2ReceiverTests(unittest.TestCase):
                 for frame_id in ids:
                     r.receive(encode_data(2, frame_id, 10, payload, 0), 100)
                 self.assertEqual(set(r.active[2]), set(ids) - {ids[3]})
-                # All remaining partial frames can still complete.
+                # 除已淘汰帧以外，仍在窗口内的未完成帧都应能补齐。
                 for frame_id in reversed(ids[:3]):
                     r.receive(encode_data(2, frame_id, 10, payload, 1), 101)
                 r.receive(encode_data(2, newest, 10, payload, 1), 102)
@@ -89,6 +90,7 @@ class V2ReceiverTests(unittest.TestCase):
         rows=[x for x in result['acceptance'] if x['id']=='joint_delivery']
         self.assertEqual([x['status'] for x in rows],['not_tested','pass'])
         sender['run_id']='other';self.assertFalse(build_acceptance(sender,report)['paired'])
+    # 让最新 NDI 帧在近期 EP 历史中选择时间最接近者，检验关联逻辑不会盲取最新 EP。
     def test_association_uses_nearest_history(self):
         r=self.receiver()
         for m,fid,ts in [(2,1,80000),(1,1,90000),(2,2,105000)]:

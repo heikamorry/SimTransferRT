@@ -42,6 +42,7 @@ bool sameFile(const QString &left, const QString &right) {
                                        QFileInfo(right).filesystemFilePath(), error);
 }
 
+// 启动时指定模型后等待预览任务结束，再按参数截图或退出。自动验证由此可以覆盖真实窗口和加载流程。
 int showStartupModel(rt::V2Window &window, QApplication &app, const QString &model,
                      const QString &screenshot, bool smoke) {
     auto *panel = window.findChild<rt::model::PreviewPanel *>();
@@ -77,10 +78,12 @@ int showStartupModel(rt::V2Window &window, QApplication &app, const QString &mod
     return app.exec();
 }
 #endif
-} // namespace
+} // 匿名命名空间结束
 
 int main(int argc, char **argv) {
 #ifdef SIM_MODEL_PREVIEW
+    // Qt 的默认 OpenGL 表面格式必须先于 QApplication 设置，
+    // 后续创建的模型预览窗口才能使用同一上下文配置。
     rt::model::PreviewPanel::setDefaultSurfaceFormat();
 #endif
     QApplication app(argc, argv);

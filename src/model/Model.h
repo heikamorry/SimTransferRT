@@ -12,8 +12,8 @@
 #include <vector>
 
 namespace rt::model {
-// Numeric payloads are little-endian IEEE/two's complement. Ragged ends do not include a leading
-// zero.
+// 数值字段按小端字节序保存，浮点数采用 IEEE 表示，有符号整数采用补码。
+// 变长列表用各行的累计结束偏移定位，首行的起始零隐含。
 enum class Type {
     I8,
     U8,
@@ -41,6 +41,7 @@ struct Cancelled : std::exception {
     }
 };
 
+// 耗时的解析、转换和校验通过 Task 汇报进度与检查取消。进入最终提交阶段时可通知调用方调整取消策略。
 struct Task {
     std::function<bool()> stopped;
     std::function<void(int, const QString &)> progress;
@@ -49,6 +50,7 @@ struct Task {
     void report(int, const QString &) const;
 };
 
+// 每个字段保留所属分块、语义、标量类型和分量数。定长字段按行宽索引，变长字段另外用 ends 描述各行边界。
 struct Field {
     QString section;
     QString name;
@@ -76,7 +78,7 @@ struct Dataset {
     QString loadedFormat;
     QJsonObject previousJob;
     QJsonObject descriptor;
-    std::vector<Field> fields; // Stable ID is position in the ordered schema.
+    std::vector<Field> fields; // 字段在有序模式中的位置就是稳定标识，读回时须维持对应关系。
     QByteArray bx;
     std::optional<aurora::Reply> tracking;
 
@@ -118,6 +120,7 @@ QByteArray encodeIndices(const QByteArray &canonical, Type target, const Task &)
 double displayNumber(Type, const char *);
 void endianCopy(char *, const char *, int, bool);
 
+// 在原始字节上逐步读取标记、行或定长数据块，并维护当前位置，便于格式解析报告截断位置。
 struct Cursor {
     const char *begin;
     const char *p;
@@ -187,4 +190,4 @@ struct JobResult {
 JobResult convert(Snapshot, const QString &output, const QString &archiveDir, const Task &);
 void archiveWrite(const QString &, const Dataset &, const QJsonObject &record, const Task &);
 Dataset archiveRead(const QString &, const Task &, QJsonObject *record = nullptr);
-} // namespace rt::model
+} // 命名空间 rt::model 结束

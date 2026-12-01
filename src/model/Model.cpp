@@ -38,6 +38,7 @@ bool integer(Type t) {
     throw std::runtime_error(s.toUtf8().constData());
 }
 
+// 先检查乘法和预算，再依声明的元组数、分量数分配存储，避免损坏文件诱发溢出或异常大的分配。
 qint64 checked(qint64 a, qint64 b, qint64 limit) {
     if (a < 0 || b < 0 || (b && a > limit / b))
         fail("声明的长度、数量或内存超过本模块预算");
@@ -168,6 +169,7 @@ Field description(const QJsonObject &j) {
     return f;
 }
 
+// 按读入的映射把物理字段恢复到清单定义的逻辑顺序，再应用各字段的原始描述。
 void applyManifest(Dataset &d, const QJsonObject &j, const std::vector<int> &ids) {
     if (j["version"].toInt() != 1 || !j["fields"].isArray() || !j["dataset"].isObject())
         fail("不支持的属性映射版本");
@@ -202,6 +204,7 @@ void applyManifest(Dataset &d, const QJsonObject &j, const std::vector<int> &ids
     d.descriptor = j["dataset"].toObject();
 }
 
+// 检查字段的尺寸、变长偏移和几何拓扑之间的引用关系，使各格式读入后服从同一数据集约束。
 void validate(const Dataset &d, const Task &t) {
     if (d.pieces() < 1 || d.pieces() > 4096 || d.fields.size() > 8192)
         fail("数据集分块或字段数量超限");
@@ -296,6 +299,7 @@ QString fileHash(const QString &path, const Task &t) {
     return QString::fromLatin1(h.result().toHex());
 }
 
+// 将字段原始字节和变长列表的结束偏移都纳入 SHA-256。相同的数值序列若划分成不同的行，也会得到不同摘要。
 QString fieldHash(const Field &f, const Task &t) {
     QCryptographicHash h(QCryptographicHash::Sha256);
     auto feed = [&](const char *b, qint64 n) {
@@ -312,6 +316,7 @@ QString fieldHash(const Field &f, const Task &t) {
     return QString::fromLatin1(h.result().toHex());
 }
 
+// 转换回读后按字段逐项核对数据集。几何外观相同也可能存在标量类型、拓扑或属性差异。
 void compare(const Dataset &a, const Dataset &b, const Task &t) {
     if (a.bx != b.bx)
         fail("回读校验失败：BX 原始应答字节不同");
@@ -343,6 +348,7 @@ void compare(const Dataset &a, const Dataset &b, const Task &t) {
     }
 }
 
+// 设备一次写入可能只消费部分字节，按实际已写数量推进，直至写完整段或遇到错误。
 void writeAll(QIODevice &out, const char *p, qint64 n) {
     while (n) {
         auto k = out.write(p, n);
@@ -483,4 +489,4 @@ const char *Cursor::take(qint64 n) {
     p += n;
     return first;
 }
-} // namespace rt::model
+} // 命名空间 rt::model 结束

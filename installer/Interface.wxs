@@ -16,6 +16,7 @@
       <DialogRef Id="DiskCostDlg" />
       <DialogRef Id="BrowseDlg" />
       <DialogRef Id="InstallDirDlg" />
+      <!-- 将安装向导的按钮与 MSI 动作或下一页关联。同一按钮的多个动作按 Order 执行，先校验再跳转。 -->
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" />
       <Publish Dialog="BrowseDlg" Control="OK" Event="DoAction" Value="WixUIValidatePath_X64" Order="3" />
       <Publish Dialog="BrowseDlg" Control="OK" Event="SpawnDialog" Value="InvalidDirDlg" Order="4" Condition="WIXUI_INSTALLDIR_VALID &lt;&gt; &quot;1&quot;" />

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded diagnostic DATA/NACK receiver; no SUCCESS or hardware timing claims."""
+"""用于诊断的 V1 DATA/NACK 接收端，重组和补发状态有界。交付结果写入本地报告，时间戳用于分析主机处理。"""
 from __future__ import annotations
 import argparse
 from collections import deque
@@ -118,8 +118,8 @@ class ReceiverRuntime:
         self.metrics['poll_total_us'] += elapsed
         self.metrics['poll_max_us'] = max(self.metrics['poll_max_us'], elapsed)
         for packet in packets:
-            # Budget is consumed at generation even when sendto fails; never restart
-            # or implicitly retry requests outside the model's per-fragment timers.
+            # NACK 生成时已消耗该缺片的预算，即使 sendto 失败也沿用模型原定计时。
+            # 外层套接字逻辑不另行重启或补发请求。
             self.event('nack_generated', logic_id=struct.unpack_from('<I', packet, 8)[0],
                        ranges=[list(struct.unpack_from('<HH', packet, i)) for i in range(16, len(packet)-4, 4)])
             for _ in range(2 if self.args.duplicate_nack else 1):
@@ -176,8 +176,8 @@ class ReceiverRuntime:
             self.metrics['select_max_us'] = max(self.metrics['select_max_us'], elapsed)
             if readable:
                 batch_begin = self.clock()
-                # Bound both packet count and elapsed work. A busy socket cannot
-                # indefinitely starve 2ms/10ms timers; gaps are requested this round.
+                # 同时限制每批处理包数和耗时，使繁忙套接字也会让出机会给 2 毫秒和 10 毫秒定时任务。
+                # 本轮发现的缺口仍可请求。
                 for index in range(64):
                     receive_begin = self.clock()
                     try:
@@ -185,7 +185,7 @@ class ReceiverRuntime:
                     except OSError as exc:
                         if not self.recoverable('recv', exc):
                             raise
-                        break  # Yield to timers; persistent errors cannot busy-loop.
+                        break  # 将控制权交还定时器，避免持续发生的套接字错误引起空转。
                     finally:
                         elapsed = (self.clock() - receive_begin) * 1e6
                         self.metrics['receive_total_us'] += elapsed
@@ -216,9 +216,8 @@ class ReceiverRuntime:
                 try:
                     atomic_json(self.args.status_file, self.progress())
                 except OSError as exc:
-                    # An optional observer checkpoint must never terminate DATA
-                    # processing. Windows readers may temporarily deny replacement.
-                    # No immediate retry: preserve the ordinary checkpoint cadence.
+                    # 周期诊断快照写入失败不能中止收包。Windows 读者可能暂时占住文件，
+                    # 应等到正常的下个检查点再尝试替换。
                     self.metrics['checkpoint_failures'] += 1
                     self.last_checkpoint_error = dict(local_monotonic_s=self.clock(),
                         path=self.args.status_file, code=error_code(exc), error=repr(exc))
@@ -284,7 +283,7 @@ class ReceiverRuntime:
                 except Exception:
                     self.cleanup_errors.append('socket.close: ' + traceback.format_exc())
                     status = 1
-            # Each cleanup is isolated: even output/trace/close failure must try JSON.
+            # 各项清理彼此独立。即使业务输出、跟踪写入或关闭失败，仍要尝试写最终 JSON。
             try:
                 if self.args.output and self.last_frame is not None:
                     Path(self.args.output).write_bytes(self.last_frame)
@@ -304,8 +303,7 @@ class ReceiverRuntime:
             try:
                 report = self.report()
             except Exception:
-                # If diagnostic assembly itself fails, preserve a minimal report
-                # instead of losing the original runtime failure and all counters.
+                # 若详细诊断报告组装失败，仍写入最小报告以保留最初的运行错误和已有计数。
                 status = 1
                 generation_error = traceback.format_exc()
                 print('ERROR assembling receiver report:\n' + generation_error, file=sys.stderr, flush=True)
@@ -324,8 +322,7 @@ class ReceiverRuntime:
 
 
 def interrupt_handler(signum, frame):
-    # Windows process-group CTRL_BREAK_EVENT maps to SIGBREAK, not SIGINT.
-    # Reuse the bounded cleanup/report path used by Ctrl+C.
+    # Windows 进程组的 CTRL_BREAK_EVENT 映射为 SIGBREAK。此处复用 Ctrl+C 的有界停机和报告流程。
     raise KeyboardInterrupt()
 
 

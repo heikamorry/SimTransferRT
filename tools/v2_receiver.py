@@ -1,8 +1,5 @@
-"""Independent bounded V2 receiver and paired-report evidence collector.
-
-No wire session field exists. A restarted sender must use a new source endpoint,
-and receivers must be explicitly restarted/drained before reusing frame IDs.
-"""
+"""独立的 V2 接收器为每个模块维护有界重组状态，并记录可与发送报告核对的结果。
+线上没有会话编号，发送器重启时应换用源端点。复用帧号前须明确重启接收器并排空旧流量。"""
 from __future__ import annotations
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
@@ -39,6 +36,7 @@ def crc16(data):
         value = (value >> 8) ^ _BX_CRC16_TABLE[(value ^ byte) & 0xff]
     return value
 
+# 从 BX 正文逐个读取工具状态及对应长度的字段，同时核对头部和正文的 CRC16。
 def decode_bx(data):
     if not 11 <= len(data) <= 16384:
         raise ProtocolError('Aurora length')
@@ -151,7 +149,7 @@ class Receiver:
         self._receive_data(p,len(data),now)
 
     def _receive_data(self,p,packet_size,now):
-        """Already CRC/geometry-validated DATA; shared with the endpoint filter."""
+        """输入是已经通过 CRC 与分片布局检查的 DATA。端点筛选和普通接收入口共用这里的重组逻辑。"""
         immediate = False
         m, fid = p.module_id, p.frame_id
         s, active = self.stats[m], self.active[m]
@@ -164,7 +162,7 @@ class Receiver:
                 s['late'] += 1; return immediate
             advances_window = hi is None or newer(fid,hi)
             if len(active) == 4:
-                # An older partial frame can have arrived after a newer one.
+                # 较老的未完成帧可能比新帧更晚才被创建，判断先后要依据环形帧号。
                 newest = fid if advances_window else hi
                 oldest = max(active, key=lambda frame_id: (newest - frame_id) & 0xffffffff)
                 del active[oldest]
@@ -188,13 +186,14 @@ class Receiver:
             s['duplicates'] += 1; return immediate
         a.data[p.frag_idx*STEP:p.frag_idx*STEP+len(p.payload)] = p.payload
         a.seen.add(p.frag_idx); a.last=now; a.highest=max(a.highest,p.frag_idx)
-        # Each fragment advances this cursor at most once per frame. Scanning
-        # the whole received prefix on every packet made a 2 MiB frame O(n²).
+        # contiguous 始终指向连续已收前缀后的首个空位，每片最多推进游标一次。
+        # 逐包从零扫描前缀会使大帧的总工作量增长到平方级。
         while a.contiguous in a.seen:
             a.contiguous+=1
         if not a.discovered and a.contiguous<a.highest:
             a.discovered=True; a.due=now; s['gap_triggers'] += 1
             immediate = True
+        # 片已收齐时先登记传输账本，再尝试业务解码和最新帧判定，因此“完成重组”和“已消费”分别计数。
         if len(a.seen)==p.frag_cnt:
             s['completed'] += 1
             ledger=self.ledgers[m]
@@ -219,11 +218,8 @@ class Receiver:
         return immediate
 
     def poll(self, now, *, immediate_module=None):
-        """Service timers, or only a module's newly observed gap/new-frame events.
-
-        The immediate path must not infer time-based tail loss in another frame
-        while unread datagrams may still be queued in the socket.
-        """
+        """处理到期定时器。若指定模块，则只处理该模块刚观察到的片号缺口或新帧事件。
+        套接字中可能还排着旧帧的尾片，立即反馈路径不能仅凭经过的时间判定另一帧丢尾。"""
         packets=[]
         for m,active in self.active.items():
             if immediate_module is not None and m != immediate_module:
@@ -277,12 +273,9 @@ class Receiver:
                 'whole_missing_definition':'forward ID gaps observed before late arrivals, not final loss count'}
 
 class ReceiverRuntime:
-    """Read queued datagrams before time-based loss decisions, with bounded work.
-
-    A batch is limited to 64 datagrams or 500us, including rejected traffic.
-    This avoids an unbounded drain starving retry/expiry timers. It cannot
-    establish kernel arrival times or eliminate ambiguity beyond a batch limit.
-    """
+    """在按时间判断丢包前，先有限度地读取已排队的数据报。每批受 64 个数据报或 500 微秒的限制，
+    被拒收的包也占用额度。
+    这样持续流量也会让出机会给重试与过期检查。批次之外仍可能有积压，打点仅反映用户态处理时间。"""
     def __init__(self, sock, receiver, *, clock, wait_readable,
                  stop_requested=lambda: False, source_ip='127.0.0.1',
                  source_port=0, drop_first=(), drop_always=()):
@@ -308,8 +301,8 @@ class ReceiverRuntime:
         packets = self.receiver.poll(self.clock(), immediate_module=immediate_module)
         self.metrics['feedback_generated_packets'] += len(packets)
         if packets and self.wait_readable(0):
-            # Readability may belong to another module or even rejected traffic;
-            # this is backlog evidence, not a count of unnecessary NACK packets.
+            # 当前可读的报文可能属于其他模块，也可能在校验时被拒。可读只说明有积压，
+            # 不能据此断定某个 NACK 多余。
             self.metrics['feedback_polls_with_readable_socket'] += 1
         for index, nack in enumerate(packets):
             if self.stop_requested():
@@ -366,7 +359,7 @@ class ReceiverRuntime:
                 except ProtocolError:
                     self.receiver.receive(data, self.clock())
                     continue
-                # Lock only to a validated source, as in the original runtime.
+                # 先校验数据报，再锁定来源端点，避免首个无效包占据本次接收会话。
                 self.peer = address
                 if isinstance(packet, Data):
                     fragment = (packet.module_id, packet.frag_idx)
@@ -374,9 +367,8 @@ class ReceiverRuntime:
                         self.drop_count += 1
                         continue
                     immediate = self.receiver._receive_data(packet, len(data), self.clock())
-                    # Real observed gaps/new frames retain immediate first NACKs.
-                    # Time-based tails, subsequent rounds and expiry wait until
-                    # this bounded batch has first consumed available datagrams.
+                    # 当前包实际暴露的缺口或新帧立即触发首次 NACK。按时间推断的尾部丢失、
+                    # 后续轮次及过期，统一在本批读取后处理。
                     if immediate:
                         self._poll(immediate_module=packet.module_id)
                 else:
@@ -385,8 +377,7 @@ class ReceiverRuntime:
                 self.metrics['packet_limit_hits'] += 1
             self.metrics['max_batch_datagrams'] = max(self.metrics['max_batch_datagrams'], count)
             self.metrics['max_batch_us'] = max(self.metrics['max_batch_us'], self.clock()-start)
-        # Also poll on an empty socket: a genuinely missing tail must still time
-        # out. No source timestamp or existing retry deadline is shifted here.
+        # 空套接字也要轮询，使确实缺失的尾片能按期超时。此处沿用源时间戳和已有重试截止时刻。
         self._poll()
 
     def report(self):
@@ -411,8 +402,8 @@ def main(argv=None):
     clock=lambda:time.monotonic_ns()//1000
     receiver=Receiver(clock=clock)
     sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4*1024*1024)
-    # Reuse the already-regressed Windows WSAIoctl adapter. Python's socket.ioctl
-    # does not accept every Windows UDP control code, even when a constant exists.
+    # 使用已验证的 Windows WSAIoctl 适配器设置 UDP 行为。Python 的 socket.ioctl 只接受部分控制码，
+    # 即使系统定义了常量也可能无法直接调用。
     from runtime_support import configure_udp_connreset
     connreset=configure_udp_connreset(sock)
     sock.bind((args.bind,args.port));sock.setblocking(False)

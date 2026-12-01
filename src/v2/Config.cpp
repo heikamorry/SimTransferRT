@@ -10,6 +10,9 @@
 #endif
 
 namespace rt::v2 {
+#ifdef __linux__
+void observeLinuxLink(const Config &config, LinkObservation &out);
+#endif
 unsigned parseNetworkProfile(const std::string &text) {
     if (text == "100m" || text == "100" || text == "100Mbps")
         return 100;
@@ -33,6 +36,7 @@ std::string networkProfileName(unsigned mbps) {
     }
 }
 
+// 帧负载只算一次，每个分片另外计入 102 字节的协议与链路开销，以估算传输占用。
 std::uint64_t wireBytes(std::size_t n) {
     return n + 102ULL * rt::fragmentCount(n);
 }
@@ -73,6 +77,7 @@ void validateConfig(const Config &c) {
         throw std::invalid_argument("fault module must be 1 or 2");
 }
 
+// 若已知回放或设备的实际帧长，优先按实长估算。先算每帧上线耗时，再乘各源频率得平均带宽需求。
 Preflight preflight(const Config &c, std::size_t ndi, std::size_t ep, unsigned liveLinkMbps) {
     validateConfig(c);
     Preflight p;
@@ -85,8 +90,8 @@ Preflight preflight(const Config &c, std::size_t ndi, std::size_t ep, unsigned l
     p.ndiWireUs = double(nw) * 8 / p.effectiveMbps;
     p.epWireUs = double(ew) * 8 / p.effectiveMbps;
     p.synchronousWireUs = p.ndiWireUs + p.epWireUs;
-    // Periodic simulator status is a 16-byte complete snapshot. External event peaks remain
-    // unknown.
+    // 仿真器每次周期状态发送 16 字节完整快照，其固定开销计入平均速率。
+    // 外部触发的状态突发量只能在运行时观测。
     p.bitsPerSecond = double(nw) * 8 * c.ndiHz + double(ew) * 8 * c.epHz +
                       (c.statusIntervalUs ? 110.0 * 8 * 1000000 / c.statusIntervalUs : 0);
     p.utilization = p.bitsPerSecond / (p.effectiveMbps * 1000000.0);
@@ -102,14 +107,17 @@ Preflight preflight(const Config &c, std::size_t ndi, std::size_t ep, unsigned l
     return p;
 }
 
+// 用配置的源、目的地址查找本机出接口，记录可验证的本地链路速率以及无法取得速率的原因。
 LinkObservation observeLink(const Config &c) {
     LinkObservation out;
     out.observedAtUs = rt::monotonicUs();
+#ifndef __linux__
     if (c.targetIp.rfind("127.", 0) == 0) {
         out.loopback = true;
-        out.reason = "Windows/host loopback; no physical link or wire timing evidence";
+        out.reason = "Host loopback; no physical link or wire timing evidence";
         return out;
     }
+#endif
 #ifdef _WIN32
     WSADATA w{};
     if (WSAStartup(MAKEWORD(2, 2), &w)) {
@@ -184,9 +192,11 @@ LinkObservation observeLink(const Config &c) {
     out.reason = out.physical
                      ? "Observed local Ethernet hop only; remote path and egress time unverified"
                      : "Wireless/virtual interface; Ethernet serialization model is conditional";
+#elif defined(__linux__)
+    observeLinuxLink(c, out);
 #else
-    out.reason = "Automatic route/link observation is currently implemented for Windows only";
+    out.reason = "Route/link observation is unavailable on this platform";
 #endif
     return out;
 }
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

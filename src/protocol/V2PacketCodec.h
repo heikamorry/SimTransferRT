@@ -12,6 +12,7 @@ constexpr std::size_t MaxStatusPayload = 1444;
 constexpr std::size_t NackFixedSize = 24;
 constexpr std::size_t MaxNackIndices = 724;
 
+// 一帧只属于一个模块。收发双方用模块号和帧号定位这次采样，分片共用帧时间戳。
 struct Frame {
     std::uint8_t moduleId = NdiModule;
     std::uint32_t frameId = 0;
@@ -34,6 +35,7 @@ struct DataPacket {
     Bytes payload;
 };
 
+// V2 反馈列出同一模块、同一帧缺少的分片下标。STATUS 则有自己的序号，可独立于数据帧更新。
 struct Nack {
     std::uint8_t moduleId = NdiModule;
     std::uint32_t frameId = 0;
@@ -48,7 +50,8 @@ struct Status {
 
 Datagram encodeData(const Frame &, std::uint16_t index, bool retry = false);
 
-// All template datagrams belong to one frame with the same original ID and timestamp.
+// 一组模板报文来自同一原始帧，初始帧号和时间戳相同。改写这两个字段时，
+// 满片与短尾片分别复用对应的 CRC 异或修正量。
 struct DataStamp {
     std::uint32_t frameId;
     std::uint64_t timestampUs;
@@ -65,4 +68,4 @@ DataPacket decodeData(const std::uint8_t *, std::size_t);
 Nack decodeNack(const std::uint8_t *, std::size_t);
 Status decodeStatus(const std::uint8_t *, std::size_t);
 void validateIndices(const Nack &, std::uint16_t fragmentCount);
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

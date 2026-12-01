@@ -1,3 +1,4 @@
+# 源码和文本在仓库内统一换行，Windows 批处理检出为 CRLF。二进制样本跳过文本转换。
 * text=auto eol=lf
 *.md text eol=lf
 *.txt text eol=lf

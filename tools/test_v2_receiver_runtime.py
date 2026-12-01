@@ -1,9 +1,5 @@
-"""Deterministic socket-scheduling tests; no sockets, sleeps, or processes.
-
-The fake clock represents user-space processing time. These tests verify the
-bounded read-before-timeout contract, not kernel arrival timestamps or Windows
-scheduling performance.
-"""
+"""通过模拟套接字和可控时钟验证读取顺序，不创建真实套接字或进程，也无需睡眠。
+时钟表示用户态处理时间，用于验证有界批次先读已排队报文、再处理到期定时器的约定。"""
 from collections import deque
 import unittest
 
@@ -236,6 +232,7 @@ class V2ReceiverRuntimeTests(unittest.TestCase):
                 self.assertEqual(receiver.retry_events[-1]['due_us'], 100)
                 self.assertEqual(receiver.request_lateness[2].maximum, 300)
 
+    # 有效、非法、无关来源及不同包型都会消耗批次预算，持续流量下仍须给定时器留出运行机会。
     def test_all_receive_branches_obey_packet_and_time_budgets(self):
         def valid(number):
             return encode_data(1, number, 10, b'ndi', 0)
@@ -353,7 +350,7 @@ class V2ReceiverRuntimeTests(unittest.TestCase):
         stopped = [False]
         runtime, receiver, sock, clock, _ = self.make_runtime(
             stop_requested=lambda: stopped[0])
-        # 1,450 fragments, with 1,449 missing: 724 + 724 + 1 in one round.
+        # 共 1450 片，其中 1449 片缺失。同一请求轮次拆成三份 NACK，下标数量依次为 724、724、1。
         payload = b'x' * (STEP * 1449 + 1)
         receiver.receive(encode_data(2, 1, 10, payload, 0), 100)
         original_send = sock.sendto
@@ -403,9 +400,8 @@ class V2ReceiverRuntimeTests(unittest.TestCase):
         self.assertEqual(receiver.retry_events[-1]['due_us'], 2100)
         self.assertEqual(receiver.request_lateness[2].maximum, 1900)
 
-        # A bounded drain cannot prove that all missing packets are absent from
-        # the kernel queue. The next batch completes this frame without waiting
-        # for the already-requested retransmission or hiding the prior NACK.
+        # 有界排空无法证明剩余内核队列中没有所缺原包。下一批可能直接用原包补齐，
+        # 此前已发的 NACK 仍须如实记录。
         runtime.service_once()
         self.assertEqual(receiver.stats[2]['completed'], 1)
         self.assertEqual(receiver.stats[2]['consumed'], 1)

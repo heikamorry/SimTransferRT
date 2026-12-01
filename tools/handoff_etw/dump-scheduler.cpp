@@ -69,7 +69,7 @@ VOID WINAPI onEvent(PEVENT_RECORD e) {
             ctx.lastQpc = qpc;
     }
     if (opcode == CswitchOpcode) {
-        // Thread_V2 CSwitch starts with two IDs (u32), then eight byte-sized fields.
+        // Thread_V2 的 CSwitch 负载先存两个 32 位线程号，后接八个单字节字段。
         if (len < 16) {
             ++ctx.shortRecords;
             return;
@@ -81,7 +81,7 @@ VOID WINAPI onEvent(PEVENT_RECORD e) {
         if (newTid == ctx.target)
             emit(ctx, *e, "switch_in", oldTid, 0, -1, -1, -1);
     } else if (opcode == ReadyThreadOpcode) {
-        // ReadyThread's first field is the target TID, not EventHeader.ThreadId.
+        // ReadyThread 的目标线程号位于负载第一项。事件头 ThreadId 标识记录事件的线程，二者含义不同。
         if (len < 8) {
             ++ctx.shortRecords;
             return;
@@ -89,7 +89,7 @@ VOID WINAPI onEvent(PEVENT_RECORD e) {
         if (u32(bytes) == ctx.target)
             emit(ctx, *e, "ready_thread", e->EventHeader.ThreadId, 0, -1, -1, bytes[6]);
     } else if (opcode >= 1 && opcode <= 4) {
-        // Thread_V2_TypeGroup1 event data begins with PID then TID.
+        // Thread_V2_TypeGroup1 的事件数据先给出进程号，再给出线程号。
         if (len < 8) {
             ++ctx.shortRecords;
             return;
@@ -100,7 +100,7 @@ VOID WINAPI onEvent(PEVENT_RECORD e) {
 }
 
 int selfTest() {
-    // Synthetic layout/time test exercises the same callback without recording ETW.
+    // 使用合成的布局和时间戳调用同一解析回调，测试无需在主机上真正录制 ETW。
     Context c{123, 10000000};
     const unsigned char switchPayload[] = {48, 0, 0, 0, 123, 0, 0, 0, 8, 8, 0, 0, 4, 0, 5, 0};
     const unsigned char readyPayload[] = {123, 0, 0, 0, 0, 0, 1, 0};
@@ -123,7 +123,7 @@ int selfTest() {
     onEvent(&e);
     return c.selectedEvents == 2 && toUs(1234010, c.freq) == 123401 ? 0 : 1;
 }
-} // namespace
+} // 匿名命名空间结束
 
 int wmain(int argc, wchar_t **argv) {
     if (argc == 2 && std::wcscmp(argv[1], L"--self-test") == 0)

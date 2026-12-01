@@ -15,6 +15,8 @@
 #include <vector>
 
 namespace rt::v2 {
+// 一份只读编码结果可被多个发送动作共享。crc 校验原始整帧，
+// packets 中每个 UDP 报文还带有自己的包尾 CRC。
 struct EncodedPayload {
     explicit EncodedPayload(const Frame &);
     std::size_t byteSize;
@@ -22,6 +24,7 @@ struct EncodedPayload {
     std::vector<Datagram> packets;
 };
 
+// 采样线程交给发送线程的不可变帧。timestampUs 随包传输，以下主机打点则用于分解采样、准备和等待时间。
 struct PreparedFrame {
     std::uint8_t moduleId = 0;
     std::uint32_t frameId = 0;
@@ -37,9 +40,13 @@ struct PreparedFrame {
 };
 
 using PreparedPtr = std::shared_ptr<const PreparedFrame>;
+// planned 是原定采样时刻，sampled 是生产线程本轮实际采样打点，ready 是编码就绪时刻（微秒，
+// 传零时在编码后补记）。
+// sourceCounter 是来源观测到的计数。它与主机时间使用不同的量纲。
 PreparedPtr prepareFrame(Frame frame, std::uint64_t planned, std::uint64_t sampled,
                          std::uint64_t ready = 0, std::uint64_t sourceCounter = 0);
 
+// 对重复发送的静态 EP 数据只分片一次，后续采样共享模板，在取包时写入新帧号和时间戳。
 class StaticEpPayload {
   public:
     explicit StaticEpPayload(Bytes);
@@ -49,6 +56,7 @@ class StaticEpPayload {
     std::shared_ptr<const EncodedPayload> payload_;
 };
 
+// 分别累加帧数、帧号、整帧 CRC 和时间戳，双端报告可用这些汇总值交叉核对传输结果。
 struct Ledger {
     std::uint64_t count = 0;
     std::uint64_t idSum = 0;
@@ -90,8 +98,8 @@ struct ModuleStats {
     Ledger submitted;
 };
 
-// All times use the sender's monotonic clock. The producer issues its notification
-// after releasing the mailbox lock, so the sender can dequeue before this stamp exists.
+// 交接各阶段都使用主机单调时钟。生产者释放邮箱锁后才发通知并打点，因此发送者有可能先出队，
+// 通知时刻稍后才可读。
 struct FrameHandoff {
     std::uint64_t enqueuedUs = 0;
     std::uint64_t waitBeginUs = 0;
@@ -112,7 +120,7 @@ struct DispatchCounts {
 };
 
 struct DispatchIdentity {
-    std::uint8_t moduleId = 0; // Zero until the first dispatch.
+    std::uint8_t moduleId = 0; // 首次调度前为零，此后标识最近一次调度的模块。
     std::uint32_t frameId = 0;
     std::uint16_t index = 0;
     std::uint64_t startUs = 0;
@@ -121,11 +129,11 @@ struct DispatchIdentity {
 };
 
 struct PendingHead {
-    std::uint8_t moduleId = 0; // Zero if this module had no competing initial packet.
+    std::uint8_t moduleId = 0; // 该模块没有参与竞争的首发包时为零。
     std::uint32_t frameId = 0;
     std::uint64_t deadlineUs = 0;
     std::size_t nextFragment = 0;
-    std::size_t fragmentsRemaining = 0; // Original submission order, excluding duplicates.
+    std::size_t fragmentsRemaining = 0; // 按原始提交顺序统计剩余首发片数，注入的重复包另计。
     bool duplicatePending = false;
 };
 
@@ -166,6 +174,7 @@ struct PacketEvent {
     bool success = false;
 };
 
+// 记录一次首发超期的具体帧及各阶段时间，用于区分开始发送前的等待与分片发送本身的耗时。
 struct InitialDeadlineEvent {
     std::uint8_t moduleId;
     std::uint32_t frameId;
@@ -205,6 +214,7 @@ struct FragmentInterval {
     bool pendingCompletion = false;
 };
 
+// 从首片尝试到末片结算描述整帧首发跨度，另保留编码就绪和邮箱打点，以便追溯更早的等待。
 struct FragmentSpan {
     std::uint8_t moduleId = 0;
     std::uint32_t frameId = 0;
@@ -214,8 +224,8 @@ struct FragmentSpan {
     std::uint64_t dequeuedUs = 0;
     std::uint64_t firstAttemptUs = 0;
     std::uint64_t endUs = 0;
-    // These four disjoint parts sum to spanUs(). An all-dropped frame uses
-    // beforeFirstCallUs for its entire span, as there was no transport call.
+    // 四段互不重叠的耗时相加等于 spanUs()。若整帧都被故障注入丢弃，就没有传输调用，
+    // 整个跨度归入 beforeFirstCallUs。
     std::uint64_t ownCallUs = 0;
     std::uint64_t beforeFirstCallUs = 0;
     std::uint64_t betweenCallsUs = 0;
@@ -241,7 +251,7 @@ struct FragmentSpan {
 
 struct GapPacket {
     std::uint8_t moduleId = 0;
-    std::uint32_t id = 0; // Frame ID for DATA; independent sequence for STATUS.
+    std::uint32_t id = 0; // DATA 使用帧号，STATUS 使用独立递增的状态序号。
     std::uint16_t index = 0;
     const char *kind = nullptr;
     std::uint64_t planUs = 0;
@@ -273,7 +283,7 @@ struct GapEpFrame {
 inline constexpr std::size_t MaxGlobalGapViolationPairs = 64;
 
 struct EngineSnapshot {
-    // Index zero is the full dispatch stream; module IDs index their original DATA streams.
+    // 下标 0 统计全部调度，下标 1、2 分别对应 NDI、EP 的首发 DATA。
     std::array<WorstGap, 3> worstPacketGaps{};
     std::vector<WorstGap> globalGapViolationPairs;
     std::vector<GapEpFrame> gapPreviousEpFrames;
@@ -303,7 +313,7 @@ struct EngineSnapshot {
     std::shared_ptr<const FragmentSpan> worstNdiReadyToEnd;
 };
 
-// One owner on the send thread. Producers only hand over immutable PreparedFrames.
+// 引擎状态由发送线程独占。生产者只交付只读的 PreparedFrame，分片进度、重传队列和计数都由发送线程更新。
 class Engine {
   public:
     explicit Engine(Config, unsigned liveLinkMbps = 0);
@@ -319,8 +329,8 @@ class Engine {
     void setNextSample(std::uint8_t module, std::uint64_t plannedUs);
     bool step(std::uint64_t nowUs, const SendFunction &,
               const std::function<std::uint64_t()> &clock);
-    // Same selection and accounting as step(); an asynchronous transport is
-    // observed to completion on this thread, so initiation is never success.
+    // 使用与 step 相同的选包和记账规则。异步发送须由当前线程取到完成结果后才结算，
+    // 提交成功只表示已经在途。
     bool stepTransport(std::uint64_t nowUs, IUdpTransport &,
                        const std::function<std::uint64_t()> &clock);
     std::uint64_t nextDueUs() const;
@@ -329,6 +339,7 @@ class Engine {
     EngineSnapshot snapshot() const;
 
   private:
+    // 每个缓存槽保存一帧的首发游标及待补发下标。即使帧退出缓存，在途发送也可继续持有该槽直到完成。
     struct Slot {
         PreparedPtr p;
         std::size_t next = 0;
@@ -403,6 +414,8 @@ class Engine {
     std::array<std::uint64_t, 2> nextSample_{};
     std::deque<Retry> retries_;
     std::deque<QueuedStatus> statuses_;
+    // allowedTick_ 约束下一包何时可发，originalTick_ 跟踪首发包的原计划。
+    // 它们以微秒乘以有效 Mbit/s 的整数刻度表示。
     std::uint64_t allowedTick_ = 0;
     std::uint64_t originalTick_ = 0;
     std::uint64_t lastGlobalStart_ = 0;
@@ -437,4 +450,4 @@ class Engine {
     void recordFragment(Slot &, FragmentInterval);
     void finishFragmentSpan(Slot &);
 };
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

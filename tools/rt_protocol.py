@@ -1,4 +1,5 @@
-"""Independent Python implementation of the uploaded wire format. No READY/FIN/ACK/SUCCESS."""
+"""独立实现 V1 线上格式，供诊断与跨实现校验使用。协议消息只使用 DATA 和 NACK，
+交付结果在本地报告中核对。"""
 from __future__ import annotations
 import struct
 import zlib
@@ -86,10 +87,12 @@ def merge_ranges(ids) -> list[tuple[int, int]]:
             result.append((index, 1))
     return result
 
+# 将缺片下标合并为连续范围，并按每包能容纳的范围数拆分 NACK，避免超出 UDP 报文预算。
 def nack_packets(logic: int, missing) -> list[bytes]:
     ranges = merge_ranges(missing)
     return [encode_nack(logic, ranges[i:i + MAX_RANGES]) for i in range(0, len(ranges), MAX_RANGES)]
 
+# 按模块号升序串接“模块号、长度、原始负载”，同时设置模块掩码。解码器用它核对顺序和总长度。
 def build_modules(modules: dict[int, bytes]) -> tuple[int, bytes]:
     if not modules or any(not 0 <= m < 32 for m in modules):
         raise ProtocolError('modules')

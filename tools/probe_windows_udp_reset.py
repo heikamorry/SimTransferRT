@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Bounded Winsock ICMP experiment, separate from the sender/receiver protocol tests."""
+"""在本机回环上限时观察 Winsock 如何处理 UDP 引发的 ICMP 错误，
+供对比系统默认设置和禁用连接重置提示后的行为。"""
 import argparse
 import select
 import socket
@@ -19,6 +20,7 @@ def main():
         return 0
     results = []
     packet = encode_nack(1, [(2, 1)])
+    # 两轮都向刚关闭的本机端口发送相同报文，记录读取错误后再从有效对端发包，验证套接字仍可接收。
     for suppress in (False, True):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
             peer.bind(('127.0.0.1', 0))

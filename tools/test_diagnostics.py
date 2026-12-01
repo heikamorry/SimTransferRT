@@ -24,6 +24,7 @@ def reports(count=3):
     return sender, receiver
 
 
+# 构造同轮、错轮、回绕及残缺清单，逐项核对发送分母和接收去向，确认错误汇总不会把漏帧判为成功。
 class ReconciliationTests(unittest.TestCase):
     def test_missing_entire_frame_and_wrap_use_sender_denominator(self):
         sender = {'stats': {'built': 4}, 'next_logic_id': 2}
@@ -157,7 +158,8 @@ class AcceptanceTests(unittest.TestCase):
                 sender, receiver = reports()
                 sender['timing']['abs_interval_minus_20000us'].update(max_us=maximum, p99_us=100)
                 result = self.evaluate(sender=sender, receiver=receiver)
-                self.assertTrue(result['timing_target_pass'])  # Historical field is unchanged.
+                # 历史字段继续按原先口径解释，严格阈值另作判定。
+                self.assertTrue(result['timing_target_pass'])
                 self.assertTrue(result['functional_target_pass'])
                 self.assertEqual(result['sampling_jitter_target_pass'], passes)
                 self.assertEqual(case_passed(result), passes)
@@ -197,7 +199,8 @@ class AcceptanceTests(unittest.TestCase):
             if case == 'C':
                 receiver.update(completed=0, expired=3, max_requests_for_fragment=3)
                 receiver['frame_manifest'].update(completed=[], expired=[[1, 3]])
-                sender['stats']['initialFullySubmittedFrames'] = 0  # Intentional injected drops.
+                # 这些丢片由测试按计划注入，统计时应根据用例的预期判断恢复结果。
+                sender['stats']['initialFullySubmittedFrames'] = 0
             sender['timing']['abs_interval_minus_20000us']['max_us'] = 11614
             result = self.evaluate(case, sender, receiver)
             self.assertTrue(result['functional_target_pass'])

@@ -1,7 +1,6 @@
 #pragma once
-// Medical identity for the simulator: a pale clinical gradient, a faint Rod of
-// Asclepius watermark and an ECG baseline. Header-only so every GUI target that
-// compiles the windows picks it up without another translation unit.
+// 主窗口的浅色渐变、蛇杖水印和心电线共用这套绘制代码。作为头文件供不同 GUI 目标直接引用，
+// 图标与窗口标识使用同一几何。
 #include <QColor>
 #include <QIcon>
 #include <QImage>
@@ -17,7 +16,7 @@
 
 namespace rt::ui {
 namespace detail {
-// Draw in a square coordinate system so the icon and watermark scale together.
+// 在正方形逻辑坐标系中绘制，缩放图标和水印时保持比例一致。
 inline void paintAsclepius(QPainter &p, const QRectF &box, const QColor &color) {
     const qreal side = std::min(box.width(), box.height());
     if (side <= 1)
@@ -35,7 +34,7 @@ inline void paintAsclepius(QPainter &p, const QRectF &box, const QColor &color) 
     staff.closeSubpath();
     p.fillPath(staff, color);
 
-    // Gaps where the serpent passes behind the staff separate the two coils.
+    // 蛇身经过杖后处留白，形成前后遮挡关系并区分两段盘绕。
     QPainterPath coils;
     coils.moveTo(63, 16);
     coils.cubicTo(79, 21, 66, 29, 49, 33);
@@ -82,15 +81,12 @@ inline QPixmap medicalMark(int logical) {
     p.end();
     return pm;
 }
-} // namespace detail
+} // 命名空间 detail 结束
 
 using detail::medicalMark;
 
-// Window and taskbar icon. The PNG renditions are decoded by QtGui's built-in
-// PNG reader, so the icon still appears when the optional ICO image-format
-// plugin is missing from a deployment. Each size is registered explicitly so
-// Windows picks the crisp 16/20/24/32 pixel rendition instead of downscaling a
-// large bitmap for the title bar.
+// 为窗口和任务栏显式登记多种尺寸的 PNG，由 QtGui 内置读取器解码。缺少可选 ICO 插件时仍可显示。
+// Windows 标题栏也能直接选取合适的小尺寸资源，避免从大图缩小导致笔画模糊。
 inline QIcon appIcon() {
     QIcon icon;
     for (int size : {16, 20, 24, 32, 40, 48, 64, 128, 256}) {
@@ -99,7 +95,7 @@ inline QIcon appIcon() {
             icon.addPixmap(pixmap, QIcon::Normal, QIcon::Off);
     }
     if (icon.isNull()) {
-        // Last resort: paint the mark directly, no image plugin involved.
+        // 若资源均不可用，最后直接用画笔生成图标，无需图像解码插件。
         for (int size : {16, 24, 32, 48, 64, 128, 256}) {
             QImage image = detail::medicalMark(size).toImage().scaled(
                 size, size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -110,9 +106,8 @@ inline QIcon appIcon() {
     return icon;
 }
 
-// A reserved stretch area in the header keeps the decorative mark visible
-// without painting over the title or the usage badge. Vector painting follows
-// the screen's device pixel ratio, including when moving between monitors.
+// 标题区给装饰图形单独预留可伸缩空间，避免遮盖文字。矢量绘制遵循当前屏幕像素比，
+// 跨屏移动时也能正确缩放。
 class MedicalWatermark final : public QWidget {
   public:
     explicit MedicalWatermark(QWidget *parent = nullptr) : QWidget(parent) {
@@ -155,20 +150,19 @@ class MedicalBackdrop final : public QWidget {
         }
         if (cachedSize_ != size() || cachedDpr_ != dpr) {
             background_ = QImage();
-            // A resize can invalidate just a sliver. Do not rasterize the full
-            // window for a small repaint, including disjoint dirty rectangles.
+            // 窗口尺寸变化有时只使边缘或数个小区域失效。处理局部重绘时避免重新栅格化整窗。
             qint64 dirtyArea = 0;
             for (const QRect &area : event->region())
                 dirtyArea += qint64(area.width()) * area.height();
             if (2 * dirtyArea < qint64(width()) * height()) {
-                // A later return to an old size still needs a fresh cache.
+                // 即使后来恢复到旧尺寸，也须根据当前窗口状态重新生成缓存。
                 cachedSize_ = {};
                 paintBackground(p);
                 return;
             }
             cachedSize_ = size();
             cachedDpr_ = dpr;
-            // Hold at most one 32 MiB image; very large surfaces retain vector painting.
+            // 最多保留一张 32 MiB 的图像，尺寸超过预算时直接进行矢量绘制。
             constexpr int maxPixels = 8 * 1024 * 1024;
             const qreal w = std::ceil(width() * dpr);
             const qreal h = std::ceil(height() * dpr);
@@ -187,7 +181,7 @@ class MedicalBackdrop final : public QWidget {
             paintBackground(p);
             return;
         }
-        // A partially covered edge must blend with the actual backing store.
+        // 部分覆盖的边缘像素须与实际目标背景混合以保证过渡自然。
         const QRect interior(0, 0, width() - (width() * dpr != background_.width()),
                              height() - (height() * dpr != background_.height()));
         if (!interior.contains(event->region().boundingRect())) {
@@ -222,7 +216,7 @@ class MedicalBackdrop final : public QWidget {
         detail::paintAsclepius(p,
                                QRectF(width() - s * 0.30, height() - s * 0.90, s * 0.42, s * 0.84),
                                QColor(12, 92, 118, 16));
-        // ECG baseline: a quiet monitor trace behind the lower band.
+        // 在窗口下部绘制低对比度的心电基线。
         QPainterPath ecg;
         const qreal base = height() * 0.90;
         const qreal unit = std::max<qreal>(26, width() / 26);
@@ -240,4 +234,4 @@ class MedicalBackdrop final : public QWidget {
         p.drawPath(ecg);
     }
 };
-} // namespace rt::ui
+} // 命名空间 rt::ui 结束

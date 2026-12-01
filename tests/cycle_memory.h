@@ -3,6 +3,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#elif defined(__linux__)
+#include <fstream>
+#include <sstream>
+#include <string>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -10,6 +15,7 @@
 #include <cstdint>
 #include <exception>
 #include <mutex>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 
@@ -19,7 +25,9 @@ struct Reading {
     std::int64_t privateBytes;
 };
 
+// 读取当前进程的驻留与私有内存，各平台按其可取得的进程指标填表，供同平台的循环前后比较。
 inline Reading readCurrent() {
+#ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX counters{};
     if (!GetProcessMemoryInfo(GetCurrentProcess(),
                               reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters),
@@ -29,6 +37,23 @@ inline Reading readCurrent() {
     }
     return {static_cast<std::int64_t>(counters.WorkingSetSize),
             static_cast<std::int64_t>(counters.PrivateUsage)};
+#else
+    std::ifstream status("/proc/self/status");
+    std::int64_t rss = -1, anonymous = -1;
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.compare(0, 6, "VmRSS:") != 0 && line.compare(0, 8, "RssAnon:") != 0)
+            continue;
+        std::istringstream values(line);
+        std::string field, unit;
+        std::int64_t kib = 0;
+        if (values >> field >> kib >> unit && unit == "kB")
+            (field == "VmRSS:" ? rss : anonymous) = kib * 1024;
+        if (rss >= 0 && anonymous >= 0)
+            return {rss, anonymous};
+    }
+    throw std::runtime_error("VmRSS or RssAnon unavailable in /proc/self/status");
+#endif
 }
 
 struct Peaks {
@@ -38,8 +63,8 @@ struct Peaks {
     static constexpr int intervalMs = 20;
 };
 
-// Scope one sampler to one load/convert/unload cycle. Windows' native peak
-// working set counter is cumulative over the entire life of the process.
+// 每次加载、转换、卸载循环单独创建采样器。Windows 的系统工作集峰值从进程启动开始累计，
+// 须另行采样才能观察某一轮的峰值。
 class Sampler {
   public:
     Sampler() {
@@ -109,5 +134,4 @@ class Sampler {
     bool stopping_ = false;
     std::thread worker_;
 };
-} // namespace cycle_memory
-#endif
+} // 命名空间 cycle_memory 结束

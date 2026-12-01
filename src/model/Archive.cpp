@@ -6,13 +6,14 @@
 
 namespace rt::model {
 namespace {
-std::mutex archiveLock; // The distributed serial HDF5 build need not be thread-safe.
+std::mutex archiveLock; // 随包分发的串行 HDF5 库不一定支持并发调用，归档读写在本进程内共用这一把锁。
 
 void ok(herr_t result, const QString &where) {
     if (result < 0)
         fail("HDF5 " + where + " 失败");
 }
 
+// HDF5 的文件、组、类型和数据集使用不同关闭函数。把句柄与对应关闭函数绑定，异常返回时也能释放。
 struct Handle {
     hid_t id;
     herr_t (*closeFn)(hid_t);
@@ -68,6 +69,7 @@ hid_t fileType(Type t) {
     fail("未知的档案数值类型");
 }
 
+// 打开已有节点前核对它是本文件中的硬链接，确保归档读回只访问受检的本地节点。
 void localLink(hid_t parent, const QByteArray &name) {
     H5L_info2_t info{};
     if (H5Lget_info2(parent, name.constData(), &info, H5P_DEFAULT) < 0 ||
@@ -91,6 +93,8 @@ void put(hid_t parent, const QByteArray &name, Type type, qint64 rows, int cols,
     Handle properties(H5Pcreate(H5P_DATASET_CREATE), H5Pclose, "properties");
     const qint64 rowBytes = qint64(cols) * width(type);
     auto block = std::max<qint64>(1, 262144 / rowBytes);
+    // 按完整元组决定块尺寸，目标约为 256 KiB。较大数据集启用 shuffle 和 DEFLATE，
+    // 写入时分段检查取消请求。
     if (rows && checked(rows, rowBytes) >= 4096) {
         hsize_t chunk[]{hsize_t(std::min(rows, block)), hsize_t(cols)};
         ok(H5Pset_chunk(properties, 2, chunk), "分块");
@@ -112,6 +116,7 @@ void put(hid_t parent, const QByteArray &name, Type type, qint64 rows, int cols,
     ds.close(name);
 }
 
+// 按清单核对数据集的类型与形状，并在预算内分配内存后读取，防止把损坏档案的声明直接用于分配。
 QByteArray get(hid_t parent, const QByteArray &name, Type type, qint64 rows, int cols, qint64 limit,
                const Task &t) {
     localLink(parent, name);
@@ -158,8 +163,9 @@ void metadata(hid_t g, const QByteArray &name, const QJsonObject &record, const 
     auto bytes = json(record);
     put(g, name, Type::U8, bytes.size(), 1, bytes.constData(), t);
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 将模式、任务记录及各字段的原始值写到同一档案。变长字段的结束偏移随值一起保存。
 void archiveWrite(const QString &path, const Dataset &d, const QJsonObject &record, const Task &t) {
     std::lock_guard<std::mutex> lock(archiveLock);
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
@@ -203,6 +209,7 @@ void archiveWrite(const QString &path, const Dataset &d, const QJsonObject &reco
     file.close(path);
 }
 
+// 先校验归档身份和模式版本，再按清单读取字段并核对 SHA-256，最后恢复转换记录。
 Dataset archiveRead(const QString &path, const Task &t, QJsonObject *record) {
     std::lock_guard<std::mutex> lock(archiveLock);
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
@@ -263,4 +270,4 @@ Dataset archiveRead(const QString &path, const Task &t, QJsonObject *record) {
         *record = job;
     return d;
 }
-} // namespace rt::model
+} // 命名空间 rt::model 结束

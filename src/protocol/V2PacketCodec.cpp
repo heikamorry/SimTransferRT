@@ -43,6 +43,7 @@ void stampIdentity(Datagram &d, std::uint32_t frameId, std::uint64_t timestampUs
     put64(d.bytes.data() + 24, timestampUs);
 }
 
+// 先验证通用头、保留字节和包尾 CRC，再让各包型解读自己的字段。
 void check(const std::uint8_t *p, std::size_t n, std::uint8_t type, std::size_t minimum) {
     if (!p || n < minimum || n > MaxDatagram)
         throw ProtocolError("V2 invalid datagram length");
@@ -53,8 +54,9 @@ void check(const std::uint8_t *p, std::size_t n, std::uint8_t type, std::size_t 
     if (crc32(p, n - 4) != readLe32(p + n - 4))
         throw ProtocolError("V2 CRC32 mismatch");
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 将业务帧按下标切出一个 DATA 报文。偏移量以业务负载为起点，协议头和包尾 CRC 另外计入报文长度。
 Datagram encodeData(const Frame &f, std::uint16_t index, bool retry) {
     module(f.moduleId);
     auto count = f.fragmentCount();
@@ -77,9 +79,9 @@ Datagram encodeData(const Frame &f, std::uint16_t index, bool retry) {
 
 DataStamp makeDataStamp(const std::vector<Datagram> &packets, std::uint32_t frameId,
                         std::uint64_t timestampUs) {
-    // For equal-length inputs, CRC32(A) XOR CRC32(A XOR D) depends only on D.
-    // Every fragment has the same changes at offsets 12 and 24. Only the tail can
-    // have a different length, so one or two ordinary CRC evaluations suffice.
+    // 对长度相同的消息，两次 CRC32 的异或差只取决于哪些位发生了变化。
+    // 模板在偏移 12 和 24 处改写相同的字段，
+    // 所以满片共用一个修正量。短尾片的 CRC 覆盖长度不同，需要单独计算。
     if (packets.empty())
         throw ProtocolError("empty V2 DATA template");
     const auto delta = [&](Datagram d) {
@@ -91,12 +93,14 @@ DataStamp makeDataStamp(const std::vector<Datagram> &packets, std::uint32_t fram
     return {frameId, timestampUs, full, tail};
 }
 
+// 在待发送的分片上写入新身份后，按报文是否满载选择修正量，就地更新包尾的四字节 CRC。
 void DataStamp::apply(Datagram &d) const {
     stampIdentity(d, frameId, timestampUs);
     auto *checksum = d.bytes.data() + d.size - 4;
     writeLe32(checksum, readLe32(checksum) ^ (d.size == MaxDatagram ? fullCrcXor : tailCrcXor));
 }
 
+// 解码后还要根据帧长核对片数、下标和本片应有的负载长度，避免将不一致的元数据送入重组器。
 DataPacket decodeData(const std::uint8_t *p, std::size_t n) {
     check(p, n, DataType, Overhead);
     module(p[8]);
@@ -120,6 +124,7 @@ DataPacket decodeData(const std::uint8_t *p, std::size_t n) {
     return d;
 }
 
+// 每个缺片下标占两个字节。CRC 紧跟下标表，编码和解码都必须据表项数确定报文长度。
 Datagram encodeNack(const Nack &n) {
     module(n.moduleId);
     if (n.indices.empty() || n.indices.size() > MaxNackIndices)
@@ -159,6 +164,7 @@ Nack decodeNack(const std::uint8_t *p, std::size_t n) {
     return out;
 }
 
+// NACK 解码时只能按协议最大帧长检查下标。找到发送缓存中的目标帧后，再按这帧的实际片数做更严格的校验。
 void validateIndices(const Nack &n, std::uint16_t count) {
     module(n.moduleId);
     if (!count || n.indices.empty() || n.indices.size() > MaxNackIndices)
@@ -168,6 +174,7 @@ void validateIndices(const Nack &n, std::uint16_t count) {
             throw ProtocolError("V2 NACK index outside cached frame");
 }
 
+// 状态快照使用独立的序号和时间戳，接收方据此决定是否更新当前状态。
 Datagram encodeStatus(const Status &s) {
     if (s.payload.size() > MaxStatusPayload)
         throw ProtocolError("V2 status cannot be fragmented");
@@ -193,4 +200,4 @@ Status decodeStatus(const std::uint8_t *p, std::size_t n) {
     s.payload.assign(p + StatusHeaderSize, p + n - 4);
     return s;
 }
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

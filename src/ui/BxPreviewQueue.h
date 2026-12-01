@@ -11,7 +11,7 @@ struct BxPreview {
     std::uint32_t frameId;
 };
 
-// Single latest frame shared by the receiver and the GUI under receiverMutex.
+// 接收线程与 GUI 在 receiverMutex 保护下交换最新一帧 BX，慢预览不会累积一串待显示的大对象。
 class BxPreviewQueue {
   public:
     void begin() {
@@ -37,7 +37,7 @@ class BxPreviewQueue {
         latest_.reset();
     }
 
-    // The caller owns the replaced buffer and releases it after unlocking.
+    // 把被替换的缓冲区交回调用方，在解锁后再释放，缩短接收线程与 GUI 争锁的时间。
     void offer(std::optional<BxPreview> &frame) {
         if (state_ != State::Closed)
             latest_.swap(frame);
@@ -51,6 +51,7 @@ class BxPreviewQueue {
                 return {};
         } else if (panelBusy || now < nextUs_)
             return {};
+        // 正常接收时两次取出至少相隔 100 毫秒。结束会话时允许接收线程退出后直接取走最后一帧。
         nextUs_ = now + 100000;
         return std::exchange(latest_, std::nullopt);
     }
@@ -65,4 +66,4 @@ class BxPreviewQueue {
     std::optional<BxPreview> latest_;
     std::uint64_t nextUs_ = 0;
 };
-} // namespace rt
+} // 命名空间 rt 结束

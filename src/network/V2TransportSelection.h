@@ -6,6 +6,7 @@
 #endif
 
 namespace rt::v2 {
+// 将配置中的后端名称解析为会话工厂。编译时是否启用 Asio 决定哪些名称可以实际构造套接字。
 inline Session::TransportFactory selectTransport(const std::string &name) {
     if (name == "native" || name.empty())
         return [] {
@@ -23,4 +24,4 @@ inline Session::TransportFactory selectTransport(const std::string &name) {
 #endif
     throw std::invalid_argument("Unknown V2 transport: " + name);
 }
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

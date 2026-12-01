@@ -10,7 +10,7 @@ class AsioReceiverSocket final {
     AsioReceiverSocket(std::uint32_t bindIp, std::uint16_t port);
     ~AsioReceiverSocket();
     void waitReadable(std::uint64_t deadlineUs);
-    // Nonblocking observation when reporting NACK generation. Does not consume data.
+    // 非阻塞地查看套接字当前是否可读，用于给 NACK 诊断附上队列状态。检查本身不会取走数据报。
     std::optional<bool> readableNow() const;
     // 返回 -1 表示当前没有数据；零字节 UDP 包仍然算作一次读取。
     // 缓冲区至少为 MaxDatagram + 1 字节，以便协议层拒绝被截断的超长报文。
@@ -22,4 +22,4 @@ class AsioReceiverSocket final {
     struct Impl;
     std::unique_ptr<Impl> p_;
 };
-} // namespace rt
+} // 命名空间 rt 结束

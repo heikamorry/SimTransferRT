@@ -6,6 +6,7 @@
 
 namespace rt::v2 {
 namespace {
+// 数值参数先验证整串和允许范围，再转成配置字段，避免多余字符或越界值被当作合法选项。
 std::uint64_t number(const std::string &s, std::uint64_t maximum) {
     if (s.empty() || s.front() == '-' || s.front() == '+')
         throw std::invalid_argument("invalid unsigned integer: " + s);
@@ -31,8 +32,9 @@ bool traceMode(const std::string &value, const std::string &option) {
         return false;
     throw std::invalid_argument(option + " expects on or off");
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 把命令行选项映射到同一份 V2 配置。时间参数在入口统一换算为微秒，运行器可以直接比较时限。
 CliOptions parseV2Options(int argc, char **argv) {
     CliOptions o;
     std::optional<unsigned> profile;
@@ -196,4 +198,4 @@ std::string v2CliHelp() {
            "  --fragment-trigger-report new-file.json (snapshot on EP first-to-last span >=18 ms)\n"
            "Simulated 60 Hz is not proof of Aurora hardware sampling at 60 Hz.\n";
 }
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

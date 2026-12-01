@@ -37,7 +37,7 @@ QByteArray b64(QByteArrayView input) {
     for (auto c : input)
         if (uchar(c) > 32)
             clean += c;
-    // VTK encodes the compressed header and payload as separate, padded Base64 streams.
+    // VTK 可把压缩头和数据体分别编码成各自带填充的 Base64 段，因此要能跨过中间填充继续解码。
     QByteArray out;
     qsizetype first = 0;
     while (first < clean.size()) {
@@ -64,6 +64,7 @@ struct Encoding {
     std::set<qint64> offsets;
 };
 
+// 根据 VTP 声明的字宽和端序提取块头。压缩长度和解压后大小均需先核对，再分配目标内存。
 QByteArray block(QByteArrayView bytes, const Encoding &enc, const Task &t) {
     qint64 pos = 0;
     auto number = [&]() {
@@ -100,7 +101,7 @@ QByteArray block(QByteArrayView bytes, const Encoding &enc, const Task &t) {
     auto last = number();
     if (n > 1048576 || last > chunk || chunk > budget || (n && !chunk))
         fail("无效的 VTP 压缩块头");
-    // VTK writes last=0 when every block has full size.
+    // 各块恰好等长时 VTK 将 last 写为零。有块的情况下，最后一块按完整块长计算。
     auto final = n ? (last ? last : chunk) : 0;
     auto size = n ? checked(n - 1, chunk) + final : 0;
     if (size > budget)
@@ -129,6 +130,7 @@ QByteArray block(QByteArrayView bytes, const Encoding &enc, const Task &t) {
     return result;
 }
 
+// 读取 DataArray 的声明后按文本、内嵌二进制或附加区定位值，再归一化到内部字段表示。
 Field values(QDomElement a, const Encoding &enc, const Task &t) {
     if (a.tagName() != "DataArray")
         fail("VTP 尚未实现数组 " + a.tagName() + " / " + a.attribute("type"));
@@ -276,8 +278,9 @@ void informationKeys(QXmlStreamWriter &writer, const QString &xml) {
     if (reader.hasError())
         fail("VTP InformationKey 描述无效 " + reader.errorString());
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 按 Piece 读取几何、连接关系和属性数组，保留字段声明，以便写回时复原各分块。
 Dataset readVtp(const QByteArray &bytes, const Task &t) {
     Encoding enc;
     QByteArray xmlBytes;
@@ -494,6 +497,7 @@ Dataset readVtp(const QByteArray &bytes, const Task &t) {
     return d;
 }
 
+// 由数据集生成 PolyData XML，并按字段类型及元组布局写入数组，保留可还原的附加信息。
 void writeVtp(QIODevice &out, const Dataset &d, const Task &t) {
     QByteArray header;
     QXmlStreamWriter x(&header);
@@ -591,4 +595,4 @@ void writeVtp(QIODevice &out, const Dataset &d, const Task &t) {
     }
     writeAll(out, "</AppendedData></VTKFile>\n");
 }
-} // namespace rt::model
+} // 命名空间 rt::model 结束

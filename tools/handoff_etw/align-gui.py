@@ -1,4 +1,4 @@
-"""Align each module's worst widget frame with its GUI thread's same-run scheduler events."""
+"""将各模块最慢的一次控件更新与同次运行的 GUI 线程调度记录对齐，区分排队、唤醒和控件处理耗时。"""
 
 import argparse
 import json
@@ -6,7 +6,7 @@ import runpy
 from pathlib import Path
 
 
-# Reuse the same ETW decoder, raw clock validation and interval slicing as fragment analysis.
+# 沿用分片分析使用的 ETW 解码器、原始时钟验证和区间截取方法，确保两种报告的时间口径一致。
 FRAGMENTS = runpy.run_path(str(Path(__file__).with_name("align-fragments.py")))
 STAMPS = ("completed_us", "enqueued_us", "batch_taken_us", "apply_started_us", "widget_updated_us")
 STAGES = ("complete_to_enqueue", "enqueue_to_batch", "batch_to_apply", "apply_to_update")
@@ -103,8 +103,8 @@ def wake_relationship(wake, enqueued, batch):
         raise ValueError("The draining event was not entered by the batch timestamp")
     def difference(left, right):
         return left - right if left is not None and right is not None else None
-    # Signed differences are intentional. A frame can inherit an older wake, a timer may
-    # drain before post starts, and GUI delivery need not wait for the posting thread's return.
+    # 时间差有意保留正负号：一帧可继承较早的唤醒，定时器可能先于投递开始取走数据，
+    # GUI 也可能先于投递线程返回就处理了事件。
     return {**wake, "enqueue_to_post_start_us": difference(started, enqueued),
             "post_call_elapsed_us": difference(returned, started),
             "post_start_to_event_entry_us": difference(entered, started),
@@ -122,7 +122,7 @@ def align(report, pid, tid, events, meta):
     if tid in (int(worker) for worker in worker_tids if worker is not None):
         raise ValueError("Window TID matches a sender or producer worker TID")
     frames = gui_frames(report)
-    # Include margins around the actual GUI clock reads for switch-boundary rounding.
+    # 在 GUI 的真实读钟点两侧留出余量，降低与线程切换边界对齐时的舍入影响。
     start = min(times[0] for _, _, times in frames) - 2
     end = max(times[-1] for _, _, times in frames) + 2
     frequency = int(trace["qpc_frequency_hz"])
@@ -140,8 +140,7 @@ def align(report, pid, tid, events, meta):
         for stage, begin, end in zip(STAGES, times, times[1:]):
             stats = timeline.measure(begin, end)
             stages[stage] = {"begin_host_us": begin, "end_host_us": end, **stats}
-        # Completed and enqueued are worker clock reads. Only the last three must
-        # be consistent with execution of the target GUI thread.
+        # 完成和排队时刻由工作线程记录。只有最后三个打点必须与目标 GUI 线程正在执行相符。
         conflicts = [key for key, stamp in zip(STAMPS[2:], times[2:])
                      if timeline.conflicts_with_thread_timestamp(stamp)]
         queue = stages["enqueue_to_batch"]

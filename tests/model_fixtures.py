@@ -1,4 +1,4 @@
-"""Generate small, deterministic wire fixtures independently of the C++ adapters."""
+"""独立于 C++ 格式适配器生成小型且内容固定的模型样本，使读取测试拥有可逐字节核对的输入。"""
 import base64
 import pathlib
 import struct
@@ -94,6 +94,7 @@ EXTRAend_header
         b"LOOKUP_TABLE default\n11 22 33 44\n"
     )
     (out / "duplicate.vtk").write_bytes(legacy + b"FIELD properties 2\nsame 1 3 int\n1 2 3\nsame 1 3 int\n4 5 6\n")
+    # 生成 VTP 数据块的长度头和内容，供不同表示形式的样本共用。
     def block(data):
         packed = zlib.compress(data)
         return struct.pack(">4I",1,32768,len(data),len(packed))+packed

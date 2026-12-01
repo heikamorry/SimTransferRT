@@ -1,5 +1,4 @@
-/* SimTransfer RT — clinical light theme.
-   Medical teal + soft porcelain surfaces; all contrast kept for 12px text. */
+/* 模拟器浅色主题，以青绿色搭配浅色面板，保证小字号标签在背景上仍可辨认。 */
 
 QMainWindow, QDialog { background: #EFF6FA; }
 QWidget {
@@ -10,7 +9,7 @@ QWidget {
 QWidget#medicalBackdrop { background: transparent; }
 QWidget#localModelPanel { background: transparent; }
 
-/* ---------- cards and headers ---------- */
+/* 卡片和标题依靠对象名称选择器区分层次，避免影响嵌套控件。 */
 QFrame#headerCard {
     background: rgba(255, 255, 255, 0.94);
     border: 1px solid #D2E3EC;
@@ -74,7 +73,7 @@ QLabel#v2EpState { color: #2F5868; }
 QLabel#v2StatusState { color: #1F4C5E; }
 QLabel#v2Budget { color: #3E6474; line-height: 1.4; }
 
-/* ---------- buttons ---------- */
+/* 按钮通过悬停、按下和禁用状态给出鼠标与键盘操作反馈。 */
 QPushButton {
     background: #FFFFFF;
     border: 1px solid #C3D8E4;
@@ -140,7 +139,7 @@ QToolButton#modelOpen:hover { background: #0B6179; border-color: #0B6179; }
 QToolButton#modelOpen:pressed { background: #094F63; }
 QToolButton#modelOpen::menu-indicator { image: none; width: 0px; }
 
-/* ---------- inputs ---------- */
+/* 文本输入框、下拉框和数值输入框采用统一边框与焦点样式。 */
 QLineEdit, QSpinBox, QComboBox {
     background: #FFFFFF;
     border: 1px solid #C6DBE6;
@@ -150,7 +149,7 @@ QLineEdit, QSpinBox, QComboBox {
     selection-background-color: #BFE3EE;
     selection-color: #0A3B4D;
 }
-/* One control height across the forms: 22px content + 8px padding + 2px border. */
+/* 表单控件共用高度，内容 22 像素，另加合计 8 像素内边距和 2 像素边框。 */
 QLineEdit, QComboBox { min-height: 22px; }
 QSpinBox { min-height: 22px; max-height: 22px; }
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: #2C8CA8; }
@@ -212,7 +211,7 @@ QSpinBox::down-arrow {
     height: 5px;
 }
 
-/* ---------- tabs ---------- */
+/* 标签页的选中状态和页面边框共同标示当前面板。 */
 QTabWidget::pane { border: 0; background: transparent; }
 QTabBar::tab {
     background: rgba(255, 255, 255, 0.55);
@@ -232,7 +231,7 @@ QTabBar::tab:selected {
     border-color: #C3D8E4;
 }
 
-/* ---------- tables ---------- */
+/* 表格统一表头、行底色与选择效果，便于逐行查看工具和统计数据。 */
 QTableView, QTableWidget {
     background: #FFFFFF;
     alternate-background-color: #F4FAFC;
@@ -253,7 +252,7 @@ QHeaderView::section {
 }
 QTableCornerButton::section { background: #EDF6FA; border: none; }
 
-/* ---------- editors and logs ---------- */
+/* 文本编辑器和日志区采用独立样式，让连续的诊断输出保持清晰。 */
 QPlainTextEdit {
     background: #FBFDFE;
     border: 1px solid #E0EDF3;
@@ -264,7 +263,7 @@ QPlainTextEdit {
     selection-background-color: #CDE8F0;
 }
 
-/* ---------- progress and splitter ---------- */
+/* 进度条标示任务完成比例，分隔条提供可拖动的面板边界。 */
 QProgressBar {
     background: #E7F1F6;
     border: none;
@@ -279,7 +278,7 @@ QSplitter::handle:horizontal { width: 9px; }
 QSplitter::handle:vertical { height: 9px; }
 QSplitter::handle:hover { background: rgba(44, 140, 168, 0.20); border-radius: 4px; }
 
-/* ---------- scrollbars ---------- */
+/* 滚动条使用统一的滑块尺寸和状态色，适配长列表与日志。 */
 QScrollBar:vertical { background: transparent; width: 11px; margin: 2px 1px; }
 QScrollBar::handle:vertical {
     background: #B7D2DE;
@@ -299,7 +298,7 @@ QScrollBar::handle:horizontal:hover { background: #8CB8C8; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: none; background: none; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 
-/* ---------- menus and tooltips ---------- */
+/* 菜单与工具提示使用浮层背景及边框，以便与下层窗口区分。 */
 QMenu {
     background: #FFFFFF;
     border: 1px solid #D2E3EC;
@@ -317,7 +316,7 @@ QToolTip {
     border-radius: 5px;
 }
 
-/* ---------- misc ---------- */
+/* 其余选择控件和辅助组件沿用本主题的尺寸、边框及状态色。 */
 QGroupBox {
     border: 1px solid #D8E7EF;
     border-radius: 8px;

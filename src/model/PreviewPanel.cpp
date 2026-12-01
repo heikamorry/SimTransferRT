@@ -37,6 +37,11 @@
 namespace rt::model {
 void PreviewPanel::setDefaultSurfaceFormat() {
     auto format = QVTKOpenGLNativeWidget::defaultFormat();
+#ifdef SIM_VTK_GLES
+    format.setRenderableType(QSurfaceFormat::OpenGLES);
+    format.setProfile(QSurfaceFormat::NoProfile);
+    format.setVersion(3, 0);
+#endif
 #ifdef SIM_GUI_IMMEDIATE_SWAP
     format.setSwapInterval(0);
 #endif
@@ -66,7 +71,7 @@ template <size_t N> QString numbers(const std::array<float, N> &v) {
         out << fieldValue(f);
     return out.join(", ");
 }
-} // namespace
+} // 匿名命名空间结束
 
 struct PreviewPanel::Impl {
     struct Work {
@@ -136,8 +141,7 @@ struct PreviewPanel::Impl {
         networkTask = on && network;
         save->setEnabled(bool(current) && !on);
         cancelButton->setEnabled(on);
-        // Short live previews should not trigger a synchronous progress-bar repaint
-        // on the same thread that delivers NDI and EP frames to their widgets.
+        // 短时网络预览避免同步重绘进度条，因为同一个 GUI 线程还负责把 NDI 和 EP 帧显示到控件上。
         progress->setVisible(on && !network);
     }
 
@@ -147,7 +151,7 @@ struct PreviewPanel::Impl {
         {
             std::lock_guard<std::mutex> lock(mutex);
             auto gen = ++generation;
-            // Coalesce superseded open requests. Accepted conversions always create a job record.
+            // 多次打开文件时合并已被取代的请求。已接纳的转换则各自保留任务记录，以便追溯输出。
             while (!pending.empty() && !pending.back().source)
                 pending.pop_back();
             Work work;
@@ -175,7 +179,7 @@ struct PreviewPanel::Impl {
         {
             std::lock_guard<std::mutex> lock(mutex);
             auto gen = ++generation;
-            // A preview replacement policy: only the newest network object waits.
+            // 网络预览只保留等待中的最新对象。后台解码未结束时，后到的对象可以替换旧候选。
             while (!pending.empty() && !pending.back().source)
                 pending.pop_back();
             Work work;
@@ -191,6 +195,7 @@ struct PreviewPanel::Impl {
         ready.notify_one();
     }
 
+    // 将后台结果投递给 GUI 线程时附带任务代号，过时的结果不能覆盖用户后来打开的模型。
     template <class F> void post(quint64 gen, F fn) {
         QMetaObject::invokeMethod(
             panel,
@@ -201,6 +206,8 @@ struct PreviewPanel::Impl {
             Qt::QueuedConnection);
     }
 
+    // 后台线程在锁内取走一个任务后释放锁，再进行解析、转换或渲染数据准备。
+    // 向界面投递进度和结果时仍须匹配任务代号。
     void loop() {
         for (;;) {
             Work w;
@@ -217,6 +224,8 @@ struct PreviewPanel::Impl {
             auto gen = w.generation;
             auto last = w.object ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
+            // 取消检查、进度更新和进入提交阶段这三个回调共用任务代号。进度更新限频，
+            // 避免密集通知抢占显示线程。
             Task task{[this, gen] {
                           return quitting || generation != gen || cancelled == gen;
                       },
@@ -397,7 +406,7 @@ struct PreviewPanel::Impl {
                 if (f.transformUsable())
                     ++points;
             }
-            // Header plus every row; no internal scrolling for a single reply.
+            // 表头和全部工具行一次显示，单次回复无需在表内再滚动。
             int needed = trackingTable->horizontalHeader()->sizeHint().height() +
                          2 * trackingTable->frameWidth();
             for (int i = 0; i < row; ++i)
@@ -595,8 +604,7 @@ PreviewPanel::PreviewPanel(QWidget *parent) : QWidget(parent), p(std::make_uniqu
     p->state->setObjectName("modelStatus");
     p->state->setWordWrap(true);
     p->state->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    // Keep file actions together and cancellation beside task status. This
-    // avoids forcing the narrow preview pane wider just to fit four buttons.
+    // 文件操作集中放置，取消操作靠近任务状态，避免窄预览面板为了并排容纳四个按钮而被迫变宽。
     auto *statusRow = new QHBoxLayout;
     statusRow->setSpacing(8);
     statusRow->addWidget(p->state, 1);
@@ -605,7 +613,7 @@ PreviewPanel::PreviewPanel(QWidget *parent) : QWidget(parent), p(std::make_uniqu
     p->progress = new QProgressBar;
     p->progress->setTextVisible(false);
     p->progress->setFixedHeight(8);
-    // Busy changes must not repeatedly resize the OpenGL viewport.
+    // 切换忙闲状态时保持布局稳定，避免反复调整 OpenGL 视口的尺寸。
     auto progressPolicy = p->progress->sizePolicy();
     progressPolicy.setRetainSizeWhenHidden(true);
     p->progress->setSizePolicy(progressPolicy);
@@ -689,7 +697,7 @@ void PreviewPanel::beginReceiveSession() {
     p->busyTiming = {};
     p->scene->resetTiming();
     if (fileTaskActive()) {
-        // A manual load or export keeps its generation, even when the old view was live.
+        // 即使此前显示的是实时预览，手动加载或导出仍保留自己的任务代号，接收会话切换不应使它失效。
         if (p->displayedNetwork)
             p->clearView();
         return;
@@ -697,7 +705,7 @@ void PreviewPanel::beginReceiveSession() {
     if (p->displayedNetwork) {
         unload();
     } else if (p->networkTask) {
-        // Discard both queued worker callbacks and work that is still decoding.
+        // 同时作废已投递的工作线程回调和仍在解码的旧任务，避免旧会话的数据重新显示。
         ++p->generation;
         p->setBusy(false);
         p->state->setText(p->current ? p->statusBeforeNetwork : QStringLiteral("等待本轮网络 BX"));
@@ -777,4 +785,4 @@ void PreviewPanel::stop() {
 PreviewPanel::~PreviewPanel() {
     stop();
 }
-} // namespace rt::model
+} // 命名空间 rt::model 结束

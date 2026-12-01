@@ -51,8 +51,7 @@ std::optional<double> knownUnitScale(const QString &units) {
                 return true;
         return false;
     };
-    // Match complete unit names: an unsupported prefix (e.g. nanometres) must
-    // never silently become metres simply because it contains "metre".
+    // 单位须按完整名称匹配。例如 nanometres 虽含有 metre，却不能套用米到毫米的比例。
     if (matches({"mm", "millimetre", "millimetres", "millimeter", "millimeters", "毫米"}))
         return 1;
     if (matches({"cm", "centimetre", "centimetres", "centimeter", "centimeters", "厘米"}))
@@ -176,6 +175,8 @@ Dataset tracking(QByteArray bytes) {
     return d;
 }
 
+// 纹理路径相对于原模型目录解析。只将位于该目录内的本地文件纳入资源预算，
+// 缺失或外部引用的状态另记在描述信息里。
 void resources(Dataset &d, const QString &path, const Task &t) {
     auto refs = d.descriptor.value("resources").toArray();
     if (refs.isEmpty())
@@ -212,6 +213,7 @@ QString timestamp() {
     return QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
 }
 
+// 临时文件与目标置于同一目录，使写入、回读验证和最终发布可以分阶段执行。
 struct Stage {
     QString final;
     QTemporaryFile temp;
@@ -255,7 +257,7 @@ void modelWrite(QIODevice &file, const Dataset &d, const QString &fmt, const Tas
     else
         fail("未知模型导出格式 " + fmt);
 }
-} // namespace
+} // 匿名命名空间结束
 
 QString formatForPath(const QString &path) {
     auto suffix = QFileInfo(path).suffix().toLower();
@@ -272,6 +274,7 @@ QString formatForPath(const QString &path) {
     return {};
 }
 
+// 用文件内容识别实际格式，并与调用方提供的预期格式核对。全部字段和拓扑验证通过后才交出只读快照。
 Snapshot load(const QString &path, const Task &t, const QString &expected) {
     try {
         t.report(1, "打开 " + path);
@@ -343,6 +346,7 @@ QString Assessment::summary() const {
              allowed() ? "原声明可恢复，数值位和顺序必须通过回读校验" : "拒绝严格导出");
 }
 
+// 根据源字段和目标格式评估可保留的数据，先给出允许、限制或拒绝转换的原因，再开始写盘。
 Assessment assess(const Dataset &d, const QString &fmt) {
     Assessment a;
     a.preserved << "数据集描述、单位、坐标系、原始顺序";
@@ -457,6 +461,7 @@ Assessment assess(const Dataset &d, const QString &fmt) {
     return a;
 }
 
+// 依次遍历每个分块的顶点，将坐标换算为毫米并编码为单工具 BX。同时记录浮点舍入误差供回读核对。
 void writeBx(QIODevice &out, const Dataset &d, const Task &t, BxWriteStats *statsOut) {
     if (d.descriptor.value("kind").toString() == "BxPointCloud" || d.tracking)
         fail("BX 点云或跟踪数据不能再次导出为 BX");
@@ -474,7 +479,8 @@ void writeBx(QIODevice &out, const Dataset &d, const Task &t, BxWriteStats *stat
     }
     if (!total)
         fail("源模型没有可用点，未生成 BX 文件");
-    checked(total, qint64(rt::aurora::SingleToolBxSize)); // file size budget
+    // 每个点产生固定大小的回复，写入前检查总输出字节数是否在文件预算内。
+    checked(total, qint64(rt::aurora::SingleToolBxSize));
     QByteArray chunk;
     chunk.reserve(256 * 1024);
     qint64 index = 0;
@@ -529,6 +535,8 @@ void writeBx(QIODevice &out, const Dataset &d, const Task &t, BxWriteStats *stat
         *statsOut = stats;
 }
 
+// 扫描串接的 BX 时收集有效工具的位置，并将句柄、设备帧号、端口状态保存成逐点属性，
+// 让预览保留每个点的来源。
 Dataset readBx(const QByteArray &bytes, const Task &t, const QString &source) {
     if (bytes.isEmpty())
         fail("BX 文件为空");
@@ -621,6 +629,7 @@ Snapshot loadBxObject(const QByteArray &bytes, const Task &t, const QString &lab
     }
 }
 
+// 逐条回读生成的 BX，与源顶点换算后的结果核对，同时检查固定工具字段、帧号和 CRC。
 void verifyBxFile(const QString &path, const Dataset &d, const BxWriteStats &stats, const Task &t) {
     QFile in(path);
     if (!in.open(QIODevice::ReadOnly))
@@ -675,6 +684,8 @@ void verifyBxFile(const QString &path, const Dataset &d, const BxWriteStats &sta
         fail("BX 文件在预期帧数之后仍有数据");
 }
 
+// 一次转换分为能力检查、临时写入、目标回读、档案回读和最终发布。
+// 遇到失败或取消时也尝试保存本次任务记录。
 JobResult convert(Snapshot data, const QString &output, const QString &archiveDir, const Task &t) {
     JobResult result;
     result.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -771,6 +782,8 @@ JobResult convert(Snapshot data, const QString &output, const QString &archiveDi
             if (check != rec)
                 fail("档案任务记录回读不一致");
         }
+        // 目标文件和过程档案都已各自回读校验，此处进入提交阶段。若后续发布失败，
+        // 错误记录要如实反映哪些文件已存在。
         phase = "提交已校验文件";
         t.report(96, phase);
         t.check();
@@ -816,4 +829,4 @@ JobResult convert(Snapshot data, const QString &output, const QString &archiveDi
     }
     return result;
 }
-} // namespace rt::model
+} // 命名空间 rt::model 结束

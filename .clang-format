@@ -1,3 +1,4 @@
+# 项目 C++ 排版继承 LLVM 样式，以下设置固定缩进、换行与包含顺序，使批量格式化的结果一致。
 BasedOnStyle: LLVM
 IndentWidth: 4
 ColumnLimit: 100

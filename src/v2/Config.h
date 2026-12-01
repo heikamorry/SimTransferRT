@@ -3,6 +3,7 @@
 #include <string>
 
 namespace rt::v2 {
+// 一次发送会话的配置。NDI 和 EP 分别维护采样频率、初始帧号与相位，STATUS 另用独立的序号。
 struct Config {
     std::string runId;
     std::string targetIp = "127.0.0.1";
@@ -11,6 +12,7 @@ struct Config {
     std::uint16_t targetPort = 5650;
     std::uint16_t commandPort = 5500;
     std::uint16_t allowedNackPort = 0;
+    // 速率单位为 Mbit/s。观测速率和路径上限为零时表示该项未知或未配置，实际预算取可用限制中的最小值。
     unsigned linkMbps = 1000;
     unsigned observedLinkMbps = 0;
     unsigned pathLimitMbps = 0;
@@ -37,7 +39,8 @@ struct Config {
     std::uint64_t statusIntervalUs = 0;
     std::uint64_t ndiPhaseUs = 0;
     std::uint64_t epPhaseUs = 0;
-    // Deliberate, reported fault injection; never enabled by default.
+    // 故障注入默认关闭。显式开启后按 faultModule 选中一条流，注入动作计入报告，
+    // 便于验收时区分人为丢包与发送错误。
     FaultConfig faults;
     std::uint8_t faultModule = 2;
 };
@@ -51,6 +54,7 @@ struct LinkObservation {
     std::uint64_t observedAtUs = 0;
 };
 
+// 容量预检同时估算持续数据率和两路同相采样时的发送耗时，用于决定当前负载是否准许启动。
 struct Preflight {
     unsigned selectedMbps = 1000;
     unsigned effectiveMbps = 1000;
@@ -73,4 +77,4 @@ Preflight preflight(const Config &, std::size_t actualNdiBytes = 0, std::size_t 
                     unsigned liveLinkMbps = 0);
 void validateConfig(const Config &);
 LinkObservation observeLink(const Config &);
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

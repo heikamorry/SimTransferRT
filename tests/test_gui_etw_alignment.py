@@ -1,4 +1,4 @@
-"""Deterministic host-clock, thread identity and coverage checks for GUI ETW alignment."""
+"""使用固定的时钟、线程标识与覆盖区间验证 GUI 打点和 ETW 调度记录的对应关系。"""
 
 import runpy
 import unittest
@@ -125,6 +125,7 @@ class GuiAlignmentTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "do not partition"):
             self.aligned()
 
+    # 允许同批帧继承较早的唤醒，定时器也可能在 postEvent 返回前取走数据。两种交错都应如实呈现。
     def test_inherited_wake_and_timer_before_post_returns(self):
         f = self.modules[0]["worst_frame"]
         wake = {"sequence": 2, "origin_module_id": 2, "origin_frame_id": 20, "inherited": True,

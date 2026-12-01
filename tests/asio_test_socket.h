@@ -4,7 +4,7 @@
 #include <memory>
 
 namespace test {
-// Loopback peer used by GUI tests. Qt Network is not linked on this branch.
+// GUI 用例的本机 UDP 对端，通过 Asio 收发测试报文，测试目标无需链接 Qt Network。
 class UdpSocket {
   public:
     UdpSocket(std::uint16_t bindPort, std::uint16_t targetPort) {
@@ -42,4 +42,4 @@ class UdpSocket {
     std::unique_ptr<rt::IUdpTransport> socket_;
     std::uint64_t token_ = 0;
 };
-} // namespace test
+} // 命名空间 test 结束

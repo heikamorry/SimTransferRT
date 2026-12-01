@@ -1,8 +1,6 @@
-"""Run explicitly with --probe path/to/SimRtV2ProtocolTests.exe.
-
-Independent Python encodings are validated/reencoded by C++, including malformed
-vectors; C++ originated BX and packets are decoded independently by Python.
-"""
+"""通过 --probe 指定构建出的 SimRt_v2_protocol_Tests 可执行文件。
+Python 编码的合法及畸形向量交给 C++ 检查，合法向量再重编码。
+反方向则由 Python 独立解码 C++ 生成的 BX 和协议报文，避免单个实现的对称错误被往返测试掩盖。"""
 import argparse
 import json
 from pathlib import Path

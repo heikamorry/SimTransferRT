@@ -64,10 +64,10 @@ void validNumbers(const Tool &t) {
     if (!std::isfinite(t.quality) || t.quality < 0)
         throw ProtocolError("Aurora invalid quality indicator");
 }
-} // namespace
+} // 匿名命名空间结束
 
 bool Tool::transformUsable() const noexcept {
-    // Ignore reserved status bits; known out-of-volume/fault bits invalidate consumer use.
+    // 忽略保留状态位。已知的越界和故障位会使变换无法用于业务，即便报文能通过解码。
     constexpr std::uint32_t faults =
         (1u << 6) | (1u << 7) | (1u << 8) | (1u << 10) | (1u << 11) | (1u << 12);
     return status == HandleStatus::Valid && (portStatus & faults) == 0;
@@ -83,6 +83,7 @@ std::uint16_t crc16(const std::uint8_t *p, std::size_t n) noexcept {
     return c;
 }
 
+// 单条 BX 先核对头长、正文长度和两处 CRC16，再按工具状态读取相应长度的记录。
 Reply decodeBx(const std::uint8_t *p, std::size_t n) {
     if (!p || n < 11 || n > MaxBxReplyBytes)
         throw ProtocolError("Aurora invalid BX reply size");
@@ -130,6 +131,8 @@ Reply decodeBx(const std::uint8_t *p, std::size_t n) {
     return r;
 }
 
+// 按每条 BX 自带的长度推进整个序列，没有额外分隔符。即使某帧没有有效位置也要核对结构和校验值，
+// 并计入帧数。
 void scanBxSequence(const std::uint8_t *p, std::size_t n,
                     const std::function<void(const BxPosition &)> &onValid, BxScanStats &stats,
                     Reply *lastReply, const std::function<void()> &checkpoint) {
@@ -159,7 +162,7 @@ void scanBxSequence(const std::uint8_t *p, std::size_t n,
         std::size_t at = 7;
         std::array<bool, 256> handles{};
         const auto recordEnd =
-            std::size_t(6) + bodyLength - 2; // body minus the 2-byte SystemStatus
+            std::size_t(6) + bodyLength - 2; // 工具记录区截止于正文末尾的两字节系统状态之前。
         for (unsigned i = 0; i < count; ++i) {
             if (at + 2 > recordEnd)
                 throw ProtocolError("Aurora truncated tool record at offset " +
@@ -175,6 +178,8 @@ void scanBxSequence(const std::uint8_t *p, std::size_t n,
                 throw ProtocolError("Aurora duplicate handle at offset " +
                                     std::to_string(off + at));
             handles[t.handle] = true;
+            // Valid 记录按四元数、毫米位置、质量、端口状态和设备帧号的顺序读取。
+            // 位置回调只在数值校验通过后触发。
             if (t.status == HandleStatus::Valid) {
                 for (unsigned k = 0; k < 4; ++k)
                     t.quaternion[k] = getFloat(body + at + 2 + 4 * k);
@@ -242,6 +247,7 @@ encodeSingleValidTool(std::uint8_t handle, const std::array<float, 3> &positionM
     return b;
 }
 
+// 根据每个工具的状态选择记录布局，先确定正文长度，再生成可由设备协议解码器校验的头、正文和 CRC。
 Bytes encodeBx(const Reply &r) {
     if (r.tools.size() > 255)
         throw ProtocolError("Aurora handle count exceeds one byte");
@@ -304,6 +310,7 @@ Bytes generateSample(std::size_t count, std::uint32_t sourceFrame) {
     return encodeBx(r);
 }
 
+// 为设备文本命令拼接参数、十六进制 CRC16 和回车，以便与接收端的 ASCII 回复校验互相对应。
 std::string asciiCommand(const std::string &command, const std::string &parameters) {
     if (command.empty() || command.find_first_of("\r\n :") != std::string::npos ||
         parameters.find_first_of("\r\n") != std::string::npos)
@@ -364,6 +371,7 @@ void StreamDecoder::feed(const std::uint8_t *p, std::size_t n) {
     }
 }
 
+// 在累积缓冲区内区分 BX 和 ASCII 回复。数据不完整时等待下一次 feed，完整事件进入有界队列供 pop 取走。
 void StreamDecoder::parse() {
     while (!buffer_.empty()) {
         if (buffer_[0] == 0xc4) {
@@ -421,4 +429,4 @@ void StreamDecoder::parse() {
         }
     }
 }
-} // namespace rt::aurora
+} // 命名空间 rt::aurora 结束

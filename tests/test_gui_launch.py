@@ -1,4 +1,4 @@
-"""Exercise model launch, smoke and screenshot options through the actual application."""
+"""从真实应用的命令行入口验证模型加载、冒烟测试和截图，并检查失败时的退出码及文件状态。"""
 
 from pathlib import Path
 import subprocess
@@ -31,7 +31,7 @@ class GuiLaunchTests(unittest.TestCase):
         self.assertEqual(self.launch("--smoke-test", "--model"), 2)
 
     def test_capture_cannot_replace_model_with_its_image(self):
-        # Content detection allows a PLY to have any filename.
+        # 按内容识别格式，故测试用 PLY 即使采用其他文件名也可被正确识别。
         source = self.directory / "原模型.png"
         contents = fixture.read_bytes()
         source.write_bytes(contents)

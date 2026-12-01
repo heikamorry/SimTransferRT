@@ -8,6 +8,7 @@
 #include "protocol/PacketCodec.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
@@ -69,8 +70,8 @@ TraceClock captureTraceClock() {
     return c;
 }
 
-// Producers, status submissions and Stop can wake the sender even if the
-// notification arrives just before it begins waiting. Only the sender waits.
+// 生产者交帧、提交状态或请求停止时都能唤醒发送线程。即使通知恰好先于等待也要保留，
+// 只有发送线程消费该信号。
 class SenderWake {
   public:
     void notify(std::atomic<std::uint64_t> *issue = nullptr) {
@@ -159,8 +160,8 @@ class SenderWake {
 #endif
 };
 
-// The sender can dequeue before the producer reaches SetEvent. The shared
-// diagnostic timestamp outlives that race without extending the mailbox lock.
+// 发送者可能在生产者调用 SetEvent 前取走帧。共享的跟踪对象让通知时刻可以稍后写入，
+// 无需为打点延长邮箱锁的持有时间。
 struct TraceTicket {
     FrameHandoff handoff;
     std::atomic<std::uint64_t> notifyIssueUs{0};
@@ -175,14 +176,15 @@ struct SourceMailbox {
     std::mutex mutex;
     std::deque<QueuedFrame> queue;
     SourceStats stats;
-    // Used when detailed handoff tracing is off. write is published after the
-    // immutable frame, read only after consumer releases that cell. At most
-    // four resident frames, exactly the same drop-new policy as the deque.
+    // 关闭详细交接跟踪时使用固定环形邮箱。先写入只读帧再发布写游标，消费者释放槽后才推进读游标。
+    // 最多容纳四帧，满时丢弃新帧，与双端队列路径保持同一策略。
     std::array<PreparedPtr, 4> ring{};
     std::array<std::uint64_t, 4> enqueuedUs{};
     alignas(64) std::atomic<unsigned> write{0};
     alignas(64) std::atomic<unsigned> read{0};
 
+    // 单生产者先写帧和可选时间戳，再用 release 发布写游标。
+    // 消费者对写游标执行 acquire 后即可看到完整内容。
     unsigned push(PreparedPtr frame, bool stampEnqueue) {
         const auto w = write.load(std::memory_order_relaxed);
         const auto used = w - read.load(std::memory_order_acquire);
@@ -195,6 +197,7 @@ struct SourceMailbox {
         return used + 1;
     }
 
+    // 消费者先移动帧，再用 release 归还槽位。生产者对读游标执行 acquire 后才可覆盖已经腾出的空间。
     PreparedPtr pop(std::uint64_t *publishedUs = nullptr) {
         const auto r = read.load(std::memory_order_relaxed);
         if (r == write.load(std::memory_order_acquire))
@@ -223,7 +226,7 @@ Bytes readFile(const std::string &path, std::size_t max) {
         throw std::runtime_error("Cannot read complete replay payload");
     return b;
 }
-} // namespace
+} // 匿名命名空间结束
 
 struct Session::Impl {
     TransportFactory factory;
@@ -239,7 +242,7 @@ struct Session::Impl {
     std::shared_ptr<const State> state = std::make_shared<const State>();
     std::mutex statusMutex;
     std::deque<std::pair<Bytes, std::uint64_t>> statuses;
-    std::atomic<bool> hasStatus{false}; // hint only; payload ownership stays under statusMutex
+    std::atomic<bool> hasStatus{false}; // 仅提示有状态待处理，负载仍由 statusMutex 保护。
     std::uint64_t acceptedStatuses = 0;
     std::uint64_t rejectedStatuses = 0;
     std::uint64_t cancelledStatuses = 0;
@@ -249,7 +252,7 @@ struct Session::Impl {
 
     void publishState(std::shared_ptr<const State> next) {
         std::lock_guard<std::mutex> lock(mutex);
-        state.swap(next); // The previous state is released after the guard.
+        state.swap(next); // 先离开临界区，再让旧快照释放其持有的资源。
     }
 
     void execute(Config c);
@@ -258,6 +261,8 @@ struct Session::Impl {
                 const std::atomic<unsigned> &observedRate);
 };
 
+// 每个启用的源在自己的线程中按计划采样、准备完整帧并交给邮箱。
+// 唯一的发送线程负责跨模块选包及套接字操作。
 void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMailbox &mail,
                            std::size_t ndiBytes, std::size_t epBytes,
                            const std::atomic<unsigned> &observedRate) {
@@ -330,6 +335,8 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
         std::uint64_t slot = 0;
         std::uint64_t previous = 0;
         std::uint64_t nextStatsUs = 0;
+        // 从共同起点、相位和频率推导下一时隙。若构帧已经跨过数个时隙，将错过的次数计入 skipped，
+        // 避免生产线程突发追赶。
         auto advance = [&](std::uint64_t now, PreparedPtr p = {}) {
             auto next = slot + 1;
             const auto latest = (now - origin - phase) * hz / 1000000ULL + 1;
@@ -368,8 +375,7 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                 }
                 wake.notify(ticket ? &ticket->notifyIssueUs : nullptr);
             }
-            // Publish distributions after the frame is visible to the sender.
-            // Every slot is measured; the final source publication is unconditional.
+            // 先让发送线程可见新帧，再发布采样分布。每个时隙都计入测量，退出时总会发布最后一份源统计。
             if (now >= nextStatsUs) {
                 publish();
                 nextStatsUs = now + 100000;
@@ -392,6 +398,8 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                     stats.skipped += total - slot;
                 break;
             }
+            // 这里的 sampled 取自等待器的实际返回时刻，接下来才调用 ndi->read。
+            // 它衡量主机生产线程何时开始本轮采样。
             const auto sampled = now;
             ++stats.sampled;
             if (!stats.firstSampleUs)
@@ -418,6 +426,8 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                     ++stats.duplicateSource;
                 if (observation.semanticChange)
                     ++stats.semanticChanges;
+                // 遍历工具填写 observedCounter 时先取第一项展开后的计数，再检查其余工具是否一致。
+                // 没有观测时保留零值。
                 bool firstCounter = true;
                 bool mixed = false;
                 for (const auto &tool : observation.toolTimes) {
@@ -435,6 +445,8 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                 if (observation.sourceTime)
                     stats.clockErrorBoundUs =
                         std::max(stats.clockErrorBoundUs, observation.sourceTime->errorBoundUs);
+                // 真实设备帧须有经校验的时钟映射才可带源时间上线。即使计数没变，
+                // 只要工具状态发生语义变化也应继续处理。
                 if (stats.kind == "device") {
                     if (!observation.sourceTime) {
                         ++stats.unmappedSourceFrames;
@@ -447,8 +459,8 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                         continue;
                     }
                 }
-                // Reject an oversized device reply here, before it can reach the
-                // shared sender and interrupt the independent EP/status streams.
+                // 在采集线程用本次 BX 实长核对容量预算，
+                // 使超出预算的设备回复在交给共享发送器之前就被发现，避免干扰 EP 和状态流。
                 stats.payloadBytes = frame.bytes.size();
                 const auto currentBudget =
                     preflight(c, frame.bytes.size(), epBytes, observedRate.load());
@@ -457,6 +469,8 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                                              currentBudget.reason);
             }
             frame.frameId = stats.nextId++;
+            // 这里 ready 传零，要求 prepareFrame 在分片完成后记录就绪时刻。
+            // observedCounter 则保留来源计数用于诊断。
             auto p = epTemplate
                          ? epTemplate->sample(frame.frameId, planned, sampled)
                          : prepareFrame(std::move(frame), planned, sampled, 0, observedCounter);
@@ -495,7 +509,7 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
 void Session::Impl::execute(Config c) {
     State local;
 #ifdef _WIN32
-    // This dedicated sender thread exits with the session.
+    // 会话退出时，这个专用发送线程也会终止。
     local.senderPriorityRaised =
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != FALSE;
     if (!local.senderPriorityRaised)
@@ -511,7 +525,7 @@ void Session::Impl::execute(Config c) {
     local.engine.nextStatusSequence = c.initialStatusSequence;
     std::unique_ptr<Engine> engineOwner;
     std::unique_ptr<IUdpTransport>
-        udp; // lives through cancellation and delivery of terminal completions
+        udp; // 该对象须一直存活到取消请求以及最终的完成通知都处理完毕。
     std::thread observer;
     std::atomic<bool> observerStop{false};
     std::atomic<unsigned> observedRate{0};
@@ -523,7 +537,7 @@ void Session::Impl::execute(Config c) {
             if (latestObservation.observedAtUs)
                 local.link = latestObservation;
         }
-        // local keeps session metadata; event vectors belong to each published snapshot.
+        // local 保存本次会话元信息，体量较大的事件向量由各次发布的快照各自持有。
         auto next = std::make_shared<State>(local);
         if (engine)
             next->engine = engine->snapshot();
@@ -624,8 +638,8 @@ void Session::Impl::execute(Config c) {
             return lastServiceUs + (packetDue == UINT64_MAX ? 500u : 100u);
         };
         const bool ringPath = c.mailboxFastPath && !c.handoffTrace;
-        // An idle sender may briefly check the mailbox around a published NDI sample slot.
-        // At the maximum rate, cap pre/post-slot checks at 1/32 and 1/64 of a period.
+        // 发送器空闲时可在公布的 NDI 采样点附近短查邮箱。最高采样频率下，
+        // 采样前后的检查窗口分别限制为周期的 1/32 和 1/64。
         const auto ndiLeadUs = std::min(c.ndiHandoffGuardUs, 1000000u / c.ndiHz / 32);
         const auto ndiTailUs = ndiLeadUs / 2;
         std::uint64_t lastGuardSlot = 0;
@@ -652,8 +666,7 @@ void Session::Impl::execute(Config c) {
                     std::lock_guard<std::mutex> lock(sourceBox.mutex);
                     if (!sourceBox.queue.empty()) {
                         if (c.handoffTrace) {
-                            // Mark every newly visible frame, including ones that
-                            // remain behind the head until a later sender turn.
+                            // 标记当前已经可见的所有帧，包括排在队首之后、要等后续轮次才会出队的帧。
                             const auto poll = rt::monotonicUs();
                             for (auto &queued : sourceBox.queue) {
                                 auto &h = queued.ticket->handoff;
@@ -740,8 +753,7 @@ void Session::Impl::execute(Config c) {
                         "Current payload sizes exceed the effective link budget");
             }
             engine.setEffectiveMbps(budget, now);
-            // Exactly one send per turn. Stop and producer queues are revisited at every packet
-            // boundary.
+            // 每轮最多发一个包。每个包边界都重新检查停止请求和生产邮箱，长 EP 帧发送期间也能接纳 NDI。
             const auto stepUs = now;
             const bool sent = engine.stepTransport(stepUs, *udp, rt::monotonicUs);
             if (sent) {
@@ -756,19 +768,20 @@ void Session::Impl::execute(Config c) {
             const auto guardBegin = ndiSlot > ndiLeadUs ? ndiSlot - ndiLeadUs : 0;
             const auto guardEnd = ndiSlot + ndiTailUs;
             const bool nearNdi = ndiSlot && now >= guardBegin && now < guardEnd;
-            // Publish between bursts where possible. A continuously busy stream
-            // still publishes within 100 ms of the normal reporting deadline.
+            // 优先在突发发送之间发布快照。遇到持续繁忙的流，则在正常发布期限之后最多再延后 100 毫秒。
             const bool publishDue = now >= nextPublish &&
                                     ((packetDue == UINT64_MAX && !nearNdi) ||
                                      now - nextPublish >= 100000);
-            // A short pacing gap does not end a burst. Bound feedback latency by
-            // both dispatch count and elapsed time, then give the socket an idle poll.
+            // 短暂的包间节拍等待仍属于同一突发。用调度次数和经过时间共同限制反馈延迟，
+            // 并在空闲时轮询套接字。
             if (dispatchesSinceService >= maxDispatchesPerPoll || now >= nextService(packetDue) ||
                 publishDue || now >= stopAt ||
                 (packetDue == UINT64_MAX && dispatchesSinceService)) {
                 lastServiceUs = rt::monotonicUs();
                 dispatchesSinceService = 0;
                 IncomingDatagram incoming;
+                // 每轮反馈服务有包数和耗时上限。读取错误、队列为空和来源不符分别记账，
+                // 只有匹配的反馈才送入补发调度。
                 for (unsigned n = 0;
                      n < 4 && !abortRequested && (!n || rt::monotonicUs() - lastServiceUs < 40);
                      ++n) {
@@ -813,6 +826,8 @@ void Session::Impl::execute(Config c) {
                             empty = empty && box.queue.empty();
                         }
                     }
+                    // 源线程结束且已接纳工作排空后，再保留 100 毫秒反馈宽限期，
+                    // 以便接收端发回最后的缺片请求。
                     if (empty) {
                         if (!drainStart)
                             drainStart = now;
@@ -829,23 +844,20 @@ void Session::Impl::execute(Config c) {
                     local.error = "Timed out draining accepted work and receiver feedback";
                     break;
                 }
-                packetDue = engine.nextDueUs(); // Feedback may have scheduled a retry.
+                packetDue = engine.nextDueUs(); // 处理刚收到的反馈后，补发队列里可能已经出现新工作。
             }
-            // A pacing slot may have matured since the step's clock sample. Only
-            // a step declined at an already-due slot needs the guarded retry delay.
+            // step 读钟之后节拍可能刚好到期。只有在已到期仍未取得发送机会时，才采用保护性的重试间隔。
             if (packetDue <= now && (sent || packetDue > stepUs))
                 continue;
-            // A guarded retry revisits the producer queues at the next packet
-            // opportunity. Pace short on-wire gaps as before. With no pending
-            // packets, wait on the wake event until the next idle feedback poll.
+            // 在下个包发送机会重新检查生产队列。短的线上间隔继续按节拍等待。
+            // 没有待发包时则等待唤醒信号或下次空闲反馈轮询。
             auto due = packetDue <= now ? now + 20 : packetDue;
             const auto publishWake = now < nextPublish ? nextPublish : nextPublish + 100000;
             due = std::min({due, nextStatus, publishWake, nextService(packetDue), stopAt});
             if (packetDue == UINT64_MAX && ndiSlot && now < guardBegin)
                 due = std::min(due, guardBegin);
             if (packetDue == UINT64_MAX && ndiSlot && now >= guardBegin && now < guardEnd) {
-                // Never hold the sender until the NDI slot: revisit EP, status, feedback
-                // and stop between short checks, even if the NDI source stalls.
+                // 每次只做短检查，即使 NDI 采集卡住，也给 EP、状态、反馈以及停止请求保留运行机会。
                 if (lastGuardSlot != ndiSlot) {
                     lastGuardSlot = ndiSlot;
                     ++local.ndiGuardWindows;
@@ -878,6 +890,7 @@ void Session::Impl::execute(Config c) {
         local.error = "Unknown worker error";
         local.endedReason = "local_failure";
     }
+    // 先停止并回收生产者，再停止链路观察、清理邮箱和取消在途发送，最后发布结束原因和各类未完成计数。
     producerStop.request();
     for (auto &t : producers)
         if (t.joinable())
@@ -905,8 +918,8 @@ void Session::Impl::execute(Config c) {
         local.error = "UDP feedback read error: " + local.lastFeedbackReadError;
     local.finished = true;
     local.endedUs = rt::monotonicUs();
-    // A throw here would escape the worker thread and terminate the process while
-    // busy() still reports true. Keep the flag transition unconditional.
+    // 工作线程边界必须吸收异常并完成活动标志的更新，否则异常逃逸会终止进程，
+    // 调用者却仍可能看到 busy 为真。
     try {
         publish(engineOwner.get());
     } catch (const std::exception &e) {
@@ -938,6 +951,8 @@ void Session::setTransportFactory(TransportFactory factory) {
     p_->factory = std::move(factory);
 }
 
+// 开始新会话前先回收旧线程，发布初始快照并清空上次状态队列。若创建线程失败，
+// 恢复活动标志后把错误返回调用者。
 void Session::start(const Config &config) {
     if (busy())
         throw std::runtime_error("V2 session is already active or stopping");
@@ -1004,6 +1019,7 @@ bool Session::epFragmentSpanReached(std::uint64_t thresholdUs) const {
     return state.config.fragmentTrace && ep && ep->spanUs() >= thresholdUs;
 }
 
+// 在互斥保护下取得已发布状态的共享引用，离开临界区后才做 JSON 序列化，让发送线程可以继续发布后续快照。
 RunResult Session::snapshot() const {
     std::shared_ptr<const State> latest;
     {
@@ -1050,8 +1066,7 @@ bool Session::postStatus(const Bytes &b, std::uint64_t when) {
 
 namespace {
 void publishTrigger(const std::filesystem::path &destination, const std::string &json) {
-    // The watcher treats existence as completion. Stage the complete document
-    // on the same volume, with an exclusive staging directory per destination.
+    // 监视器以目标文件出现为报告完成的信号。先在同卷、目标专用的临时目录写完整文档，再发布到最终路径。
     auto staging = destination;
     staging += ".writing";
     if (!std::filesystem::create_directory(staging))
@@ -1074,7 +1089,7 @@ void publishTrigger(const std::filesystem::path &destination, const std::string 
     }
     std::filesystem::remove(staging, ec);
 }
-} // namespace
+} // 匿名命名空间结束
 
 RunResult run(const Config &c, const Session::TransportFactory &factory,
               const std::function<bool()> &cancelled, const std::string &handoffTriggerReport,
@@ -1132,4 +1147,4 @@ RunResult run(const Config &c, const Session::TransportFactory &factory,
     captureIfDue();
     return session.wait();
 }
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

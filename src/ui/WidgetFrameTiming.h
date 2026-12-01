@@ -7,7 +7,7 @@
 namespace rt::ui {
 enum class WidgetFrameDrain { FrameEvent, Timer, Explicit };
 
-// The receiver may still be returning from postEvent after the GUI has taken a batch.
+// GUI 可能在接收线程的 postEvent 返回前就取走了整批帧，因此同一次唤醒的打点需要跨线程共享。
 struct WidgetWakeTiming {
     WidgetWakeTiming(std::uint64_t sequence, unsigned module, std::uint32_t frameId)
         : sequence(sequence), module(module), frameId(frameId) {}
@@ -17,7 +17,7 @@ struct WidgetWakeTiming {
     std::atomic<std::uint64_t> postStarted{0}, postReturned{0}, eventEntered{0};
 };
 
-// One correlated sample. All times are absolute microseconds on the same host clock.
+// 把一帧从完成接收到应用到控件的各个打点关联起来，所有绝对时刻都来自同一台主机的微秒时钟。
 struct WidgetFrameTiming {
     std::uint32_t frameId{};
     unsigned queueDepth{};
@@ -65,4 +65,4 @@ struct WidgetFrameTiming {
         return row;
     }
 };
-} // namespace rt::ui
+} // 命名空间 rt::ui 结束

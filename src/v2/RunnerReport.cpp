@@ -4,6 +4,7 @@
 
 namespace rt::v2::runner_detail {
 namespace {
+// 转义引号、反斜杠和控制字符，使系统错误文本等任意字符串都能安全写入 JSON 字符串值。
 std::string quote(const std::string &s) {
     std::ostringstream o;
     o << '"';
@@ -82,6 +83,7 @@ void writeDispatchIdentity(std::ostream &o, const DispatchIdentity &previous) {
       << ",\"retry\":" << (previous.retry ? "true" : "false") << '}';
 }
 
+// 交接明细连接一次采样的准备、入队、出队和首发时刻，并保留当时竞争的队首，供分析首包等待。
 void writeFirstDispatch(std::ostream &o, const FirstDispatchEvent &e) {
     const auto &h = e.handoff;
     const auto notified = h.notifyIssueUs ? h.notifyIssueUs->load(std::memory_order_relaxed) : 0;
@@ -131,6 +133,7 @@ void writeFirstDispatch(std::ostream &o, const FirstDispatchEvent &e) {
     o << '}';
 }
 
+// 将 QPC 频率与 UTC 对照打点一并导出，使 ETW 工具能验证本次报告与调度跟踪使用同一时间域。
 void writeTraceClock(std::ostream &o, const State &s) {
     const auto &c = s.traceClock;
     o << "\"process_id\":" << c.processId << ",\"sender_tid\":" << c.senderTid
@@ -173,6 +176,7 @@ void writeHandoffTrace(std::ostream &o, const State &s) {
     o << "}}";
 }
 
+// 分片跟踪按帧写出各次传输调用和调用间隔。可选的记录缺失时输出空值，避免将其解释为零耗时。
 void writeFragmentSpan(std::ostream &o, const std::shared_ptr<const FragmentSpan> &frame) {
     if (!frame) {
         o << "null";
@@ -264,6 +268,7 @@ void writeWorstGap(std::ostream &o, const WorstGap &worst, const Distribution &a
     o << '}';
 }
 
+// 保留各模块的最差分片跨度与实际相邻包对，离线分析可由一个超限统计回到涉及的帧和分片。
 void writeFragmentTrace(std::ostream &o, const State &s) {
     if (!s.config.fragmentTrace) {
         o << "{\"enabled\":false}";
@@ -331,8 +336,9 @@ void writeFragmentTrace(std::ostream &o, const State &s) {
     o << '}';
 }
 
-} // namespace
+} // 匿名命名空间结束
 
+// 将容量预检、采样源、传输后端和引擎统计汇总为会话报告。报告字段名也被验收脚本读取。
 std::string report(const State &s) {
     std::ostringstream o;
     o << std::setprecision(12);
@@ -522,6 +528,8 @@ std::string report(const State &s) {
           << ",\"threshold\":" << quote(threshold) << ",\"measured\":" << quote(measured)
           << ",\"status\":" << quote(status) << ",\"reason\":" << quote(reason) << '}';
     };
+    // 每条模块验收项从本模块实际统计计算。无样本、设备时钟未经验证和实测超限分别表达，
+    // 防止空数据被判为通过。
     for (unsigned i = 0; i < 2; ++i) {
         const auto &a = s.sources[i];
         const auto &m = s.engine.modules[i];
@@ -631,4 +639,4 @@ std::string report(const State &s) {
     return o.str();
 }
 
-} // namespace rt::v2::runner_detail
+} // 命名空间 rt::v2::runner_detail 结束

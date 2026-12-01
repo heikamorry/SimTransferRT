@@ -1,3 +1,4 @@
+# 两代协议共用底层 CRC、字节序、主机时钟与通用类型，把这些内容放在独立核心库里。
 add_library(sim_rt_core STATIC
     protocol/Checksum.cpp protocol/PacketCodec.cpp
     core/Types.cpp core/SamplingClock.cpp
@@ -10,6 +11,7 @@ target_compile_definitions(sim_rt_core PRIVATE SIM_SOURCE_REV="${SIM_GIT_REV}" S
 target_link_libraries(sim_rt_core PUBLIC Threads::Threads)
 set_target_properties(sim_rt_core PROPERTIES AUTOMOC OFF AUTORCC OFF)
 
+# V2 库包含采集、组帧、调度及接收逻辑。原生套接字和 Asio 另建目标，使引擎也可以链接测试用传输实现。
 add_library(sim_rt_v2 STATIC
     protocol/V2PacketCodec.cpp sources/AuroraCodec.cpp sources/AuroraSource.cpp sources/NdiSource.cpp
     v2/Config.cpp v2/Engine.cpp v2/ProducerWait.cpp
@@ -21,6 +23,8 @@ target_compile_definitions(sim_rt_v2 PRIVATE SIM_BUILD_TYPE="$<CONFIG>" SIM_SOUR
 set_target_properties(sim_rt_v2 PROPERTIES AUTOMOC OFF AUTORCC OFF)
 if(WIN32)
     target_link_libraries(sim_rt_v2 PRIVATE iphlpapi ws2_32)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(sim_rt_v2 PRIVATE v2/LinuxLink.cpp)
 endif()
 
 add_library(sim_rt_native STATIC network/NativeUdpTransport.cpp)
@@ -51,13 +55,14 @@ if(SIM_WITH_ASIO)
     target_link_libraries(SimRtProbe PRIVATE sim_rt_asio)
 endif()
 set_target_properties(SimRtProbe PROPERTIES AUTOMOC OFF AUTORCC OFF)
+install(TARGETS SimRtProbe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 if(SIM_WITH_QT)
     qt_add_executable(SimTransfer
         main.cpp ui/V2Window.cpp ui/V2Window.h ../resources/resources.qrc
     )
     if(WIN32)
-        # Explorer/taskbar icon; the .ico itself is embedded through the Qt resource too.
+        # 为资源管理器及任务栏嵌入原生图标。同一 ICO 还通过 Qt 资源提供给应用内部使用。
         target_sources(SimTransfer PRIVATE ../resources/app.rc "${product_version_rc}")
         target_include_directories(SimTransfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../resources)
     endif()
@@ -77,7 +82,7 @@ if(SIM_WITH_QT)
     endif()
     set_target_properties(SimTransferCli PROPERTIES AUTOMOC OFF AUTORCC OFF)
 
-    install(TARGETS SimTransfer SimTransferCli SimRtProbe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS SimTransfer SimTransferCli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     if(WIN32 AND SIM_DEPLOY_QT)
         qt_generate_deploy_app_script(TARGET SimTransfer OUTPUT_SCRIPT deploy_script NO_UNSUPPORTED_PLATFORM_ERROR)
         install(SCRIPT ${deploy_script})

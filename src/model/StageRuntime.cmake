@@ -1,4 +1,5 @@
-# Several test programs can share one runtime directory in a parallel build.
+# 并行构建的多个测试程序可能向同一运行目录部署依赖。先锁住该目录，再按需复制 DLL 和平台插件，
+# 避免同时改写同一文件。
 file(LOCK "${directory}/.model-runtime.lock" TIMEOUT 120)
 file(MAKE_DIRECTORY "${directory}/platforms")
 foreach(library IN LISTS libraries)

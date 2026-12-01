@@ -1,4 +1,4 @@
-"""Virtual-clock receiver timing evidence; no sockets or wall-clock guarantees."""
+"""使用虚拟时钟验证接收端对首次缺片、重试和过期的时间记录，各断言只涉及可控处理时刻。"""
 import json
 import unittest
 from unittest.mock import patch
@@ -28,7 +28,7 @@ def count_requests(wires):
 class ReceiverTimingTests(unittest.TestCase):
     def timing(self, model):
         value = model.report_details(model._last_now or 0)['receiver_timing']
-        # Reports remain strict JSON even when nothing has been observed.
+        # 即使尚无任何观测，报告也必须可按严格 JSON 解析。
         json.dumps(value, allow_nan=False)
         return value
 
@@ -62,7 +62,7 @@ class ReceiverTimingTests(unittest.TestCase):
         callback_times = []
         def complete(*args):
             callback_times.append(now[0])
-            now[0] += .010  # Callback time is deliberately outside validation.
+            now[0] += .010  # 业务回调耗时应排除在校验完成时间之外，此处故意在回调中推进时钟来检验边界。
         model = ReceiverModel(complete, clock=lambda: now[0], completion_clock=lambda: now[0])
         wires = packets(fragments=2)
         model.ingest(wires[0], 0)
@@ -150,7 +150,7 @@ class ReceiverTimingTests(unittest.TestCase):
         model = ReceiverModel()
         gap(model)
         self.assertEqual(count_requests(model.poll(.0005)), 1)
-        self.assertEqual(model.frames[1].missing[2], (1, .0005))  # Old tuple API.
+        self.assertEqual(model.frames[1].missing[2], (1, .0005))  # 通过旧的元组返回接口读取，验证兼容性。
         self.assertEqual(model.poll(.010499), [])
         self.assertEqual(count_requests(model.poll(.0105)), 1)
         self.assertEqual(count_requests(model.poll(.0205)), 1)
@@ -322,7 +322,7 @@ class ReceiverTimingTests(unittest.TestCase):
 
     def test_large_nack_round_keeps_all_denominators_and_only_eight_details(self):
         model = ReceiverModel()
-        wires = packets(fragments=1460)  # <=2MiB; 730 disjoint gaps.
+        wires = packets(fragments=1460)  # 构造不超过 2 MiB 的帧，制造 730 个不连续的缺口。
         for index, wire in enumerate(wires):
             if index % 2:
                 model.ingest(wire, 0)
@@ -356,7 +356,7 @@ class ReceiverTimingTests(unittest.TestCase):
         self.assertTrue(report['receiver_timing']['runtime']['duplicate_nack_injection'])
         self.assertIn('drain', report['receiver_timing']['runtime']['mode'])
         self.assertFalse(report['receiver_timing']['histograms']['request_interval']['observed'])
-        self.assertIn('completed', report)  # Old counters remain top-level.
+        self.assertIn('completed', report)  # 原有计数器仍须位于报告顶层，以兼容已有调用方。
 
 
 if __name__ == '__main__':

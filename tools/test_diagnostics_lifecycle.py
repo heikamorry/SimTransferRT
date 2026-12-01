@@ -1,4 +1,4 @@
-"""No-traffic regression tests for orchestrator-controlled receiver lifetime."""
+"""用模拟子进程验证诊断编排器如何控制接收器寿命与停止顺序，测试无需收发真实报文。"""
 import json
 import io
 from pathlib import Path
@@ -37,7 +37,7 @@ class DiagnosticsLifecycleTests(unittest.TestCase):
                     kwargs['stdout'].write('LISTEN 127.0.0.1\n')
                     kwargs['stdout'].flush()
             else:
-                # Simulated cold startup exceeds the old two-second lifetime margin.
+                # 模拟的冷启动时间超过旧实现预留的两秒，接收宽限期需要从发送结束时另行计算。
                 virtual[0] += 3
             child = Process(name)
             children.append(child)
@@ -90,7 +90,7 @@ class DiagnosticsLifecycleTests(unittest.TestCase):
                 self.assertGreater(config['process_memory']['processes']['sender']['samples'], 0)
                 self.assertGreater(config['process_memory']['processes']['receiver']['samples'], 0)
                 self.assertEqual(result['process_memory'], config['process_memory'])
-        # Legacy original scripts retain their explicitly documented bounded lifetime.
+        # 历史脚本沿用其已约定的有限运行时长，使基线对照保持可复现。
         events, result, config = self.exercise(legacy=True)
         self.assertEqual(events[0], ('receiver-limit', '12'))
         self.assertIn('legacy fixed', config['receiver_lifetime_policy'])

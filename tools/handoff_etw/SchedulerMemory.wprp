@@ -5,6 +5,8 @@
       <BufferSize Value="1024"/>
       <Buffers Value="128"/>
     </SystemCollector>
+    <!-- 采集线程生命周期、切换、就绪、DPC 和中断等内核事件，供同次运行的时序窗口对齐。
+         内存模式使用有界缓冲。 -->
     <SystemProvider Id="SchedulerProvider">
       <Keywords>
         <Keyword Value="ProcessThread"/>

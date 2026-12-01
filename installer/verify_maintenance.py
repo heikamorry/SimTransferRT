@@ -1,4 +1,4 @@
-"""Exercise native Windows Installer dialogs and read their actual on-screen controls."""
+"""操作 Windows Installer 的真实对话框，从屏幕控件读取选中状态，以验证安装维护流程。"""
 import ctypes
 from ctypes import wintypes
 import subprocess
@@ -58,6 +58,7 @@ def control(dialog, label):
     return next((h for h in windows(dialog) if caption(h).startswith(label)), None)
 
 
+# 按进程、标题和控件组合寻找本次向导页面，等待时间受限，避免把其他安装窗口当成测试目标。
 def current_dialog(proc, title=None, pid=None, label=None, timeout=35):
     until = time.monotonic() + timeout
     while proc.poll() is None and time.monotonic() < until:
@@ -84,7 +85,7 @@ def edit_path(dialog, directory):
         ui.GetClassNameW(item, name, len(name))
         if name.value.lower() == "edit" or name.value.lower().startswith("richedit"):
             text = ctypes.create_unicode_buffer(str(directory))
-            if not send(item, 0x000C, 0, ctypes.addressof(text)):  # WM_SETTEXT
+            if not send(item, 0x000C, 0, ctypes.addressof(text)):  # WM_SETTEXT 直接设置路径输入框的文本。
                 raise RuntimeError("cannot enter the chosen folder")
             return
     raise RuntimeError("folder browser lacks an editable path")
@@ -134,7 +135,7 @@ def install_through_wizard(command, brand, folder):
         features = current_dialog(proc, title=brand + " 安装选项", pid=pid)
         for option in OPTIONS:
             box = control(features, option)
-            if not box or send(box, 0x00F0):  # BM_GETCHECK
+            if not box or send(box, 0x00F0):  # BM_GETCHECK 读取复选框的实际选中状态。
                 raise RuntimeError(f"unexpected default: {option}")
         click(features, "下一步")
         confirm_and_finish(proc, brand, pid, folder)

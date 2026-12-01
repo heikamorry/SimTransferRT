@@ -1,4 +1,4 @@
-"""Evidence gates for exported tables, independent of network timing."""
+"""用可控报告样本验证导出验收表的证据要求，无需依赖真实网络调度或流量。"""
 import copy
 import unittest
 from acceptance_report import (row, table, sender_rows, receiver_acceptance,
@@ -70,7 +70,7 @@ class AcceptanceReportTests(unittest.TestCase):
         self.assertIn('不含末片CRC', rows['receiver_ingest_span']['reason'])
         self.assertEqual(rows['receiver_reassembly_timing']['status'], 'not_measured')
         self.assertIn('无有效观测', rows['receiver_reassembly_timing']['actual'])
-        # A v1 report cannot gain the new semantics by inserting a new key.
+        # 给 V1 报告额外插入一个新键，仍不能把旧观测解释为新版定义的测量。
         timing = report['receiver_timing']
         timing['histograms']['frame_first_seen_to_validation_complete'] = copy.deepcopy(
             timing['histograms']['frame_first_seen_to_complete'])
@@ -174,6 +174,7 @@ class AcceptanceReportTests(unittest.TestCase):
                 self.assertIn(column, r)
         self.assertEqual(sum(result['status_counts'].values()), len(result['rows']))
 
+    # 即使汇总结论表面通过，也应回到端点原始清单核对帧交付，避免缺失被汇总掩盖。
     def test_forged_summary_cannot_replace_raw_manifests(self):
         sender, receiver, summary = self.pair()
         sender.pop('built_manifest')

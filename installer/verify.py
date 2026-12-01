@@ -1,4 +1,4 @@
-"""Exercise the Windows installer in an isolated folder. Machine mode requires elevation."""
+"""在隔离目录中验证 Windows 安装、维护和卸载。按计算机安装的测试需要管理员权限。"""
 import argparse
 import codecs
 import ctypes
@@ -93,7 +93,7 @@ def check_rollback_log_permissions(work):
 def command(args, *, expected=True, timeout=210, env=None, cwd=None):
     invocation = [str(a) for a in args]
     if Path(args[0]).name.lower() == "msiexec.exe":
-        # msiexec parses NAME="value with spaces" itself, before splitting arguments.
+        # msiexec 会自行解析带引号且包含空格的属性值，组装参数时需保留它所要求的引号位置。
         def msi_arg(value):
             key, sep, text = value.partition("=")
             if sep and key.isidentifier():
@@ -147,10 +147,8 @@ def exercise(release, upgrade, work, machine):
     check(not machine or ctypes.windll.shell32.IsUserAnAdmin(), "machine scope requires administrator consent")
     if release.get("sha256"):
         check(sha256(original) == release["sha256"], "the EXE differs from the recorded release")
-    # A per-user MSI on a secondary volume can produce Windows rollback-ACL
-    # warnings when the ordinary account cannot update that volume's Config.Msi.
-    # Test the actual per-machine product on the requested volume. Use the
-    # user's own application-data volume for the isolated per-user fixture.
+    # 普通用户在其他卷上可能无法更新 Config.Msi，导致按用户安装出现回滚 ACL 警告。
+    # 按计算机安装在请求的卷上验证，隔离的按用户测试使用该用户应用数据所在的卷。
     base = work if machine else Path(tempfile.mkdtemp(prefix=brand + "-", dir=os.environ["LOCALAPPDATA"]))
     install_dir = base / "医疗 软件" / brand
     install_dir.mkdir(parents=True, exist_ok=False)
@@ -281,7 +279,7 @@ def exercise(release, upgrade, work, machine):
             for folder in (install_dir, install_dir.parent, base):
                 folder.rmdir()
     finally:
-        # Only uninstall the registered test transaction at its own unique path.
+        # 仅当注册产品对应本次测试的唯一安装路径时才卸载，避免影响同机现有安装。
         registered = related(brand)
         if registered and registered <= allowed and owned():
             entries = application_entries(brand)

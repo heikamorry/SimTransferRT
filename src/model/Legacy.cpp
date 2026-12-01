@@ -45,6 +45,7 @@ QByteArray safeName(const QString &n) {
     return n.isEmpty() ? QByteArray("unnamed") : QUrl::toPercentEncoding(n);
 }
 
+// 传统 VTK 的文本模式逐个解析数值，二进制模式按大端读取并转换到内部字节序。先按声明大小核对剩余输入。
 QByteArray readData(Cursor &c, Type type, qint64 values, bool ascii, const Task &t) {
     int w = width(type);
     auto size = checked(values, w);
@@ -90,8 +91,9 @@ void writeData(QIODevice &out, Type type, const QByteArray &data, bool ascii, co
     buffer += '\n';
     writeAll(out, buffer);
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 依次读取 POLYDATA 的点、单元和属性段，将文件中的拓扑和值转换成数据集的有序字段。
 Dataset readLegacy(const QByteArray &bytes, const Task &t) {
     Cursor c(bytes);
     auto magic = c.line().trimmed();
@@ -187,6 +189,8 @@ Dataset readLegacy(const QByteArray &bytes, const Task &t) {
             f.type = Type::I64;
             auto n = number(w[1]);
             auto size = number(w[2], budget / 4);
+            // 5.1 格式将 OFFSETS 和 CONNECTIVITY 拆开存储，旧格式把每个单元的项数放在其索引之前。
+            // 两种输入都还原为内部的累计结束偏移。
             if (version >= 5.1) {
                 auto h = words();
                 if (h.size() != 2 || h[0] != "OFFSETS" || !n)
@@ -312,6 +316,7 @@ Dataset readLegacy(const QByteArray &bytes, const Task &t) {
     return d;
 }
 
+// 依据字段和拓扑重建传统 VTK 的段结构。数值经过统一输出函数，保持文本与二进制布局一致。
 void writeLegacy(QIODevice &out, const Dataset &d, const Task &t) {
     bool ascii = false;
     for (const auto &f : d.fields)
@@ -395,4 +400,4 @@ void writeLegacy(QIODevice &out, const Dataset &d, const Task &t) {
             }
     }
 }
-} // namespace rt::model
+} // 命名空间 rt::model 结束

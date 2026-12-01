@@ -1,10 +1,7 @@
-"""Bounded diagnostic reassembly/NACK model, not a production receiver.
-
-Times are user-space monotonic processing times, not kernel/NIC arrival times.
-Request budgets are consumed when NACKs are generated, even if sendto fails.
-Serial arithmetic assumes less than 2**31 frames of ambiguity; restart/full-cycle
-ID reuse needs coordinated reset because the protocol has no session identifier.
-"""
+"""V1 诊断用有界重组与缺片反馈模型。打点表示用户态单调时钟上的处理时间，
+网卡和内核的到达时刻不在测量范围内。
+生成 NACK 即消耗请求额度，即使 sendto 失败也遵守原有预算。环形序号比较假定距离小于 2³¹。
+线上没有会话字段，重启或整圈复用帧号前须协调重置。"""
 from __future__ import annotations
 from bisect import bisect_left
 from collections import OrderedDict, deque
@@ -16,7 +13,7 @@ from rt_protocol import Data, ProtocolError, decode_data, decode_modules, nack_p
 
 
 class FrameRanges:
-    """Sorted inclusive uint32 ranges, bounded diagnostic inventory, not state."""
+    """以有序的 uint32 闭区间压缩记录出现过的帧号，限制诊断清单的大小。实际重组状态独立维护。"""
     def __init__(self, limit=16384):
         self.ranges, self.limit, self.dropped = [], limit, 0
 
@@ -43,7 +40,7 @@ class FrameRanges:
 
 
 class TimingHistogram:
-    """All observations, fixed 100us buckets through 100ms plus overflow."""
+    """所有样本都计入固定直方图，普通桶间隔为 100 微秒，覆盖至 100 毫秒，更大值进入溢出桶。"""
     BUCKET_US, LAST_REGULAR_BUCKET = 100, 1000
 
     def __init__(self):
@@ -120,9 +117,8 @@ class ReceiverModel:
                           tail_registrations=0, timer_high_water=0,
                           timer_compactions=0, max_timer_lateness_us=0)
         self.on_complete, self.clock = on_complete, clock
-        # Explicit opt-in: callers passing virtual ingest times must not silently
-        # combine them with a real wall clock. Runtime supplies the same clock
-        # for ingress and post-validation observations. This never advances _now.
+        # 传入虚拟接收时刻时，须显式指定同域的完成时钟，避免将模拟时间与真实墙钟混用。
+        # 运行时在入队和校验后使用同一时钟。此观测不推进模型内部时间。
         self.completion_clock = completion_clock
         self.max_active, self.replay_window = max_active, replay_window
         self._latest, self._retired_bits = None, 0
@@ -166,6 +162,8 @@ class ReceiverModel:
         self._timing_events.append(dict(sequence=self._timing_event_total, kind=kind,
             logic_id=logic, at_us=self._timestamp_us(now), **details))
 
+    # 首次发现某个下标缺失时保存原因、发现时刻及首次可请求轮次。
+    # 同一缺口之后被再次看见时仍沿用既有预算。
     def _discover(self, logic, state, indices, now, reason, eligible_poll):
         details, added = [], 0
         for index in indices:
@@ -276,15 +274,15 @@ class ReceiverModel:
         if self._latest is None or newer(logic, self._latest):
             return False
         distance = (self._latest - logic) & 0xFFFFFFFF
-        # Active frames bypass this fence. Unseen older frames inside the window
-        # remain eligible; merely being older than the latest is not rejection.
+        # 活动帧可继续补齐。尚未见过、但仍处于回放窗口内的较老帧也有资格进入，
+        # 单凭比最新帧旧不足以拒收。
         if distance >= self.replay_window:
             self.stats['stale_window_rejections'] += 1
             return True
         return bool(self._retired_bits & (1 << distance))
 
     def _compact_timers(self):
-        # At most one live event per frame; stale heap entries have a fixed bound.
+        # 每帧只保留一个当前有效的定时事件，并限制堆中已失效条目的累积数量。
         if len(self._timers) > max(64, 4 * self.max_active):
             self._timers = [(s.timer_due, s.timer_generation, logic)
                             for logic, s in self.frames.items() if s.timer_due is not None]
@@ -315,8 +313,7 @@ class ReceiverModel:
             if reason == 'silence':
                 self._timing_histograms['silence_tail_lateness'].add(now - state.last_new - self.TAIL_SECONDS)
             else:
-                # The newer-frame predicate is handled in the same ingest call.
-                # This is a logical processing observation, not wire arrival latency.
+                # 当前 ingest 调用就能处理新帧暴露旧尾片的情况。这里的时差只描述本次处理观测。
                 self._timing_histograms['newer_frame_to_tail_discovery'].add(0)
         if state.missing:
             self._ready[logic] = None
@@ -337,7 +334,7 @@ class ReceiverModel:
                'resource-limit': 'resource_limit', 'metadata-mismatch': 'metadata_mismatch',
                'module-invalid': 'module_invalid'}[status]
         self._manifest[key].add(logic)
-        # Removal of the owning FrameState invalidates all of its timer tasks.
+        # 删除拥有分片状态的 FrameState 后，所有关联的定时任务也随之失效。
         self._compact_timers()
 
     def ingest(self, packet: bytes, now: float | None = None):
@@ -355,8 +352,7 @@ class ReceiverModel:
             self.stats['retry_flag'] += 1
         pending = self.frames.get(d.logic_id)
         if pending is not None and pending.expiry_due is not None and now >= pending.expiry_due - self.EPSILON:
-            # A packet dequeued after the final deadline cannot rescue a frame
-            # merely because the runtime has not called poll yet this turn.
+            # 即使本轮还没调用 poll，最终截止后才从套接字取出的包也不能让已经到期的帧恢复。
             self.stats['expired'] += 1
             self.retire(d.logic_id, 'three-requests-exhausted')
         if d.logic_id not in self.frames and self._is_retired(d.logic_id):
@@ -365,7 +361,7 @@ class ReceiverModel:
             return
         advanced = self._advance(d.logic_id)
         if advanced:
-            # Only a genuinely newer frame can newly expose tails; not every DATA.
+            # 只有真正推进帧号的新帧才会首次暴露旧帧尾部，普通 DATA 不应重复触发此判断。
             for logic, state in self.frames.items():
                 if newer(d.logic_id, logic):
                     self._mark_tail(logic, state, now, 'newer_frame')
@@ -385,7 +381,7 @@ class ReceiverModel:
             return
         if d.index in s.parts:
             self.stats['duplicate'] += 1
-            return  # Duplicates never renew the tail inactivity clock.
+            return  # 重复包不能重置尾部空闲计时，否则重复流量会把缺片超时无限向后推迟。
         if not s.tail_marked and d.index > s.highest + 1:
             self._discover(d.logic_id, s, range(s.highest + 1, d.index), now,
                            'gap', self._poll_sequence + 1)
@@ -394,7 +390,8 @@ class ReceiverModel:
             previous_attempts, previous_last = s.missing[d.index]
             metadata = s.missing_timing.pop(d.index)
             if previous_attempts > 0:
-                self.stats['recovered'] += 1  # Requested arrival, including flags=0.
+                # 此前被请求的缺片现已到达，首发标志为零的迟到原包同样能填补它。
+                self.stats['recovered'] += 1
                 self._timing_evidence['recovered_fragments'] += 1
                 self._timing_evidence['recovered_without_retry_flag'] += not bool(d.flags)
                 self._timing_histograms['first_request_to_recovery'].add(now - metadata.first_request)
@@ -424,12 +421,12 @@ class ReceiverModel:
                 self.stats['module_failures'] += 1
                 self.retire(d.logic_id, 'module-invalid')
                 return
-            # Read after final DATA CRC, ordered concatenation and module decode,
-            # before accounting/callbacks. Keep NACK deadlines on ingest's now.
+            # 在最后一片 CRC、按序拼接和模块解码完成后读钟，先于统计及业务回调。
+            # NACK 截止仍以 ingest 收到的时刻为基准。
             validated_at = self.completion_clock() if self.completion_clock is not None else None
             if validated_at is not None and (not math.isfinite(validated_at) or validated_at < now):
                 self._timing_evidence['invalid_completion_timestamps'] += 1
-                validated_at = None  # Bad observation cannot change protocol state.
+                validated_at = None  # 完成时刻观测异常只影响诊断，不能改变协议状态。
             self.stats['completed'] += 1
             self.stats['total_bytes'] += len(body)
             self._event('completed', d.logic_id, now)
@@ -458,7 +455,7 @@ class ReceiverModel:
                 continue
             if not s.tail_marked and now - s.last_new >= self.TAIL_SECONDS - self.EPSILON:
                 self._mark_tail(logic, s, now, eligible_poll=self._poll_sequence)
-                self._ready.pop(logic, None)  # Serviced in this processing round.
+                self._ready.pop(logic, None)  # 记录在本次处理轮次中已经服务的项目，避免同一轮重复请求。
             if any(attempts == 3 and now - last >= self.RETRY_SECONDS - self.EPSILON
                    for attempts, last in s.missing.values()):
                 self.stats['expired'] += 1

@@ -69,6 +69,7 @@ struct Capture {
     std::function<void()> onFragment65;
 };
 
+// 可控传输替身把报文与错误收集到共享记录中，使会话测试能够观察发包、反馈、异常以及关停顺序。
 class Transport : public rt::IUdpTransport {
     std::shared_ptr<Capture> capture_;
 
@@ -191,6 +192,7 @@ void statusOnly() {
     require(capture->statuses >= 8, "periodic status must stay active through its duration");
 }
 
+// 让生产者阻塞在等待路径时请求停止，核对唤醒和退出，避免测试只覆盖正常到期。
 void producerWaitCancellation() {
     using rt::v2::ProducerWait;
     rt::v2::ProducerStop stop;
@@ -383,6 +385,7 @@ void fragmentTriggerReport() {
     }
 }
 
+// 在套接字打开阶段制造失败，检查尚未发送的模块帧号和状态序号仍可用于下一会话。
 void preserveIdsOnOpenFailure() {
     auto capture = std::make_shared<Capture>();
     capture->failOpen = true;
@@ -448,6 +451,7 @@ void failedReports() {
             "source setup failure isolated from EP");
 }
 
+// 模拟设备源出错或缺少公共时钟映射，分别核对 NDI 的报告以及其他流的运行情况。
 void isolatedDeviceAndUnmapped() {
     auto capture = std::make_shared<Capture>();
     rt::v2::Config c;
@@ -546,6 +550,7 @@ void feedbackDuringPacedFrame() {
             "report counts actual nonblocking receive calls");
 }
 
+// 在一帧发送到一半时请求平滑结束，验证已接纳的分片仍有机会排空。
 void finishDuringFrame() {
     auto capture = std::make_shared<Capture>();
     rt::v2::Config c;
@@ -671,7 +676,7 @@ void oversizedDeviceReplyOnObservedLink() {
             "good NDI reply, final complete EP frame and periodic statuses survive the isolated "
             "source error");
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main() {
     try {

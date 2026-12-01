@@ -36,6 +36,7 @@ std::string hex(const std::uint8_t *p, std::size_t n) {
     return o.str();
 }
 
+// 为独立实现提供按十六进制交换的固定报文。测试可跨语言比较实际字节，覆盖字节序、长度和 CRC。
 void echoGolden() {
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -81,7 +82,7 @@ void echoGolden() {
         }
     }
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main(int argc, char **argv) {
     try {
@@ -173,6 +174,7 @@ int main(int argc, char **argv) {
         rejects([&] {
             rt::v2::encodeData(f, 0);
         });
+        // 构造只有一个缺片下标的最短 NACK，并检查下标起始偏移与整包长度，再扩充到容量边界。
         rt::v2::Nack n;
         n.moduleId = 2;
         n.frameId = 0x12345678;
@@ -202,6 +204,7 @@ int main(int argc, char **argv) {
         rejects([&] {
             rt::v2::encodeNack(n);
         });
+        // 改写字段后重算 CRC，确保解码器是因字段非法而拒绝报文，确实覆盖 CRC 之后的校验路径。
         for (auto off : {7, 8, 9, 16, 18}) {
             auto b = nack;
             b.bytes[off] = 0xff;

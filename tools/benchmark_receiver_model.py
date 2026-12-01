@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Same-input receiver CPU comparison; not UDP, latency, or throughput acceptance.
-
---before points at an archived receiver_model.py from the pre-change tree.
-Virtual input timestamps are identical in both implementations. Packet construction
-and model import are outside the timed region; ingest + poll are measured together.
-"""
+"""在完全相同的输入上对比两个接收模型的 CPU 开销。--before 指向旧版 receiver_model.py。
+两次使用同一组虚拟时刻，构造报文和导入模块都放在计时区外，只测 ingest 与 poll。
+网络吞吐量和真实传输延迟需要另外测量。"""
 import argparse
 import hashlib
 import importlib.util
@@ -30,8 +27,7 @@ def inputs(stalled):
     mask, body = build_modules({0: b'x' * 1048571})
     events = []
     if stalled:
-        # Frozen user processing time models a batch during a backlog. Sixteen
-        # incomplete frames have tail holes and retry timers not yet due.
+        # 固定用户态处理时刻来模拟积压批次。预置的十六个未完成帧各有尾部缺口，且重试截止时间尚未到达。
         for logic in range(1, 17):
             events.append((encode_data(logic, 100, mask, body, 0), 0.0))
         for index in range(731):
@@ -71,7 +67,7 @@ def main():
     for name, stalled in [('normal_20x1MiB', False), ('sixteen_stalled_plus_one_1MiB', True)]:
         events = inputs(stalled)
         samples = {'before': [], 'after': []}
-        # Alternate implementation order so warmup/order is visible, not hidden.
+        # 交替安排新旧实现的先后次序，使预热和运行顺序的影响可见。
         for round_index in range(args.rounds):
             order = [('before', before), ('after', ReceiverModel)]
             if round_index % 2:

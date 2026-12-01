@@ -4,6 +4,7 @@ import unittest
 from rt_protocol import *
 from receiver_model import ReceiverModel
 
+# V1 参考实现的字节与状态机测试，分别覆盖 CRC、固定字段偏移、片号边界以及缺片反馈。
 class ProtocolTests(unittest.TestCase):
     def setUp(self):
         self.mask, self.frame = build_modules({0: b'x' * 5000, 2: b'y' * 2500})
@@ -50,6 +51,7 @@ class ProtocolTests(unittest.TestCase):
     def test_new_frame_marks_tail(self):
         m=ReceiverModel();m.ingest(self.packets()[0],0.0);m.ingest(self.packets(2,200)[0],0.001)
         n=m.poll(0.001);self.assertTrue(any(decode_nack(x)==(1,[(1,5)]) for x in n))
+    # 用确定的时间推进三次缺片请求，再检查最终截止后的清理，避免用实际睡眠验证协议时序。
     def test_three_requests_then_expire(self):
         m=ReceiverModel();ps=self.packets()
         for i,b in enumerate(ps):

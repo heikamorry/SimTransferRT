@@ -1,4 +1,4 @@
-"""Virtual-clock regressions. No assertions here certify real Windows scheduling."""
+"""用可控虚拟时钟验证接收模型的边界与回归场景，断言针对协议状态和截止时刻。"""
 import struct
 import unittest
 from receiver_model import FrameRanges, ReceiverModel
@@ -47,7 +47,7 @@ class ReceiverRegressionTests(unittest.TestCase):
             clock.now = now
             self.assertEqual(requested(m.poll()), [(1, 2)])
             self.assertEqual(m.poll(), [])
-            m.ingest(ps[3])  # Re-registering a gap/duplicate must not reset budget.
+            m.ingest(ps[3])  # 重复发现同一缺口或收到重复包时，已经消耗的请求预算必须保留。
         clock.now = 0.029999
         self.assertEqual(m.poll(), [])
         clock.now = 0.030
@@ -109,7 +109,8 @@ class ReceiverRegressionTests(unittest.TestCase):
             m.ingest(wire, 0)
         total = []
         for now in (0, .010, .020, .030, .050, 100):
-            total.extend(requested(m.poll(now)))  # Simulate dropping every NACK/repair.
+            # 模拟每份 NACK 和每个补发包都丢失，检查请求次数仍受协议上限约束。
+            total.extend(requested(m.poll(now)))
         self.assertEqual(len(total), 9)
         self.assertEqual(m.stats['max_requests_for_fragment'], 3)
         self.assertEqual(m.stats['expired'], 1)
@@ -137,7 +138,7 @@ class ReceiverRegressionTests(unittest.TestCase):
 
     def test_more_than_363_ranges_is_one_budget_per_fragment(self):
         m = ReceiverModel()
-        ps = packets(size=2097152)  # 2 MiB FORMAT geometry, not throughput acceptance.
+        ps = packets(size=2097152)  # 使用 2 MiB 帧验证格式和分片布局，此用例不测吞吐率。
         for i, wire in enumerate(ps):
             if i % 2 or i == len(ps) - 1:
                 m.ingest(wire, 0)
@@ -200,12 +201,12 @@ class ReceiverRegressionTests(unittest.TestCase):
         m.ingest(ps[0], 0)
         for logic in range(3, 1000):
             m.ingest(packets(logic, 10)[0], 0)
-        # Existing in-flight state remains eligible despite advancing replay fence.
+        # 即使回放窗口继续前移，原本已在途的帧仍有资格完成。
         for wire in ps[1:]:
             m.ingest(wire, .001)
         self.assertEqual(m.stats['completed'], 998)
-        # Unseen but within the replay window also remains eligible.
-        m.ingest(packets(998, 10)[0], .001)  # Already terminal: duplicate.
+        # 首次见到但仍在回放窗口中的旧帧也可接收。
+        m.ingest(packets(998, 10)[0], .001)  # 该帧已终结，此次到达归入重复。
         m.ingest(packets(1002, 10)[0], .001)
         m.ingest(packets(1001, 10)[0], .001)
         self.assertEqual(m.stats['completed'], 1000)
@@ -230,7 +231,7 @@ class ReceiverRegressionTests(unittest.TestCase):
         m = ReceiverModel()
         for logic in range(1, 34):
             m.ingest(packets(logic)[0], 0)
-        self.assertEqual(len(m.frames), 32)  # Not sender's three-slot cache rule.
+        self.assertEqual(len(m.frames), 32)  # 这里验证接收侧的资源上限。发送器的三槽缓存另有规则。
         self.assertEqual(m.stats['active_evictions'], 1)
         self.assertEqual(m.stats['expired'], 0)
         m.ingest(packets(1)[1], 0)
@@ -253,7 +254,7 @@ class ReceiverRegressionTests(unittest.TestCase):
         m.ingest(packets()[3], 0)
         self.assertEqual(len(requested(m.poll(0))), 3)
         delayed = requested(m.poll(1))
-        self.assertEqual(len(delayed), 4)  # Three retries, one newly discovered tail.
+        self.assertEqual(len(delayed), 4)  # 三项是已有缺片的重试，另有一个刚发现的尾部缺口。
         self.assertEqual(m.poll(1), [])
         m.poll(1.010)
         m.poll(1.020)
@@ -275,7 +276,8 @@ class ReceiverRegressionTests(unittest.TestCase):
         m.poll(.020)
         m.ingest(ps[1], .0205)
         m.poll(.021)
-        m.ingest(ps[3], .0305)  # Frag 1 deadline .030 no longer applies; frag 3 .031.
+        # 第 1 片原来的 0.030 秒截止已失效，该场景下仍需关注第 3 片的 0.031 秒截止。
+        m.ingest(ps[3], .0305)
         self.assertEqual(m.stats['completed'], 1)
 
     def test_clock_injection_and_backwards_clock_rejection(self):
@@ -308,7 +310,7 @@ class ReceiverRegressionTests(unittest.TestCase):
         self.assertNotEqual(a[-4:], b[-4:])
 
     def test_module_header_crosses_fragment_and_module_offline_next_frame(self):
-        # Module 2's five-byte header starts one byte before the fragment edge.
+        # 模块 2 的五字节头部从分片边界的前一个字节开始，只有按片序重组后才能完整解码。
         mask, body = build_modules({0: b'x' * 1430, 2: b'y' * 2500})
         completions = []
         m = ReceiverModel(lambda data, frame, modules: completions.append(modules))

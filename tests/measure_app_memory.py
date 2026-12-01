@@ -1,4 +1,4 @@
-"""Measure the native Windows Release GUI at rest and under loopback load."""
+"""在 Windows Release 实际界面上分别测量空闲和本机回环负载下的进程内存。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -39,7 +39,7 @@ def idle_launch(gui, options):
                 values = [s[key] for s in stable]
                 return {"min": min(values), "median": statistics.median(values), "max": max(values)}
 
-            # Send the normal window-close request only to this launch.
+            # 只向本次启动的窗口发送正常关闭消息，保留其他同名应用进程。
             command = f"(Get-Process -Id {child.pid}).CloseMainWindow()"
             close = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                                     command], capture_output=True, text=True, check=True, timeout=10)

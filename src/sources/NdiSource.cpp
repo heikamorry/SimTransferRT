@@ -12,6 +12,7 @@ void ready(bool started, const HostClock &clock, const std::atomic<bool> &cancel
         throw ProtocolError("NDI host clock is required");
 }
 
+// 仿真源每次读出一条新的 BX 样本，计数每次加八，另外记录本机生成完毕的时间。
 class Simulation final : public INdiSource {
   public:
     Simulation(std::size_t tools, unsigned hz) : tools_(tools), hz_(hz) {}
@@ -57,6 +58,7 @@ class Simulation final : public INdiSource {
     SampleTracker tracker_;
 };
 
+// 回放源重复已经提供的完整回复，保留其中的设备计数，便于观察查询频率与新样本频率的区别。
 class RepeatedReply final : public INdiSource {
   public:
     explicit RepeatedReply(Bytes bytes) : bytes_(std::move(bytes)) {}
@@ -140,8 +142,8 @@ class Device final : public INdiSource {
         started_ = false;
         if (source_.state() == SourceState::Disconnected)
             return;
-        // Cancellation stops ordinary reads immediately. Cleanup gets a distinct token so
-        // TSTOP is actually sent, while Exchange still enforces its 1000 ms timeout.
+        // 正常读取须立即响应取消。清理阶段给 TSTOP 单独的取消标志，确保有机会发出停跟踪命令。
+        // 交换函数仍须遵守 1000 毫秒超时。
         std::atomic<bool> cleanupCancel{false};
         try {
             source_.stop(cleanupCancel);
@@ -169,7 +171,7 @@ class Device final : public INdiSource {
     DeviceSetup setup_;
     bool started_ = false;
 };
-} // namespace
+} // 匿名命名空间结束
 
 NdiSourceFactory simulationSourceFactory(std::size_t tools, unsigned hz) {
     if (tools > 255 || !hz || hz > 1000)
@@ -194,4 +196,4 @@ NdiSourceFactory deviceSourceFactory(Exchange exchange, DeviceSetup setup) {
         return std::make_unique<Device>(exchange, setup);
     };
 }
-} // namespace rt::aurora
+} // 命名空间 rt::aurora 结束

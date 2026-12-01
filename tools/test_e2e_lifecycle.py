@@ -1,4 +1,4 @@
-"""Mock lifecycle tests; no socket traffic or real timing assertions."""
+"""通过进程替身验证端到端用例的启动、宽限与清理顺序，使用模拟时间驱动超时路径。"""
 import subprocess
 import tempfile
 import unittest
@@ -48,6 +48,7 @@ class LifecycleTests(unittest.TestCase):
                 result = run_e2e.run_case(Path('sender.exe'), out, run_e2e.CASES[0])
         return events, result
 
+    # 接收端的停止时刻取决于发送器结束和预留尾窗，因此慢启动也不能提前结束接收。
     def test_receiver_lifetime_follows_bounded_sender_and_tail(self):
         events, result = self.exercise(False)
         self.assertTrue(result['pass'])

@@ -1,4 +1,4 @@
-"""No-traffic checks for bounded, non-intrusive process memory observations."""
+"""以受控的进程读数验证内存采样的固定空间、频率和容错，运行时无需网络流量。"""
 import ctypes
 import json
 import os
@@ -34,7 +34,8 @@ class MemorySamplingTests(unittest.TestCase):
             for second in range(13, 1810):
                 sampler.sample('sender', process, second)
         self.assertEqual(entry['samples'], 1800)
-        self.assertEqual(len(entry), 9)  # No per-sample list grows with soak duration.
+        # 内存只保留汇总与首末读数，长测时间增长不会使逐样本列表不断扩容。
+        self.assertEqual(len(entry), 9)
         self.assertLess(len(json.dumps(sampler.report())), 2000)
         self.assertIn('No stable-memory or leak-free verdict', sampler.report()['note'])
 

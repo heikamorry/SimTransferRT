@@ -1,9 +1,7 @@
-"""V2 functional matrix and explicit-duration soaks; V1 tooling is unchanged.
-
-Example: --sender build/windows-v2-release/src/SimTransferCli.exe --soak-seconds 600
-         --long-seconds 7200 --output artifacts/udp-stability/v2-validation-unique
-Functional delivery and strict timing acceptance are reported separately.
-"""
+"""运行 V2 功能矩阵及指定时长的稳定性测试，交付和严格时序分别判定。
+可用 --sender build/windows-v2-release/SimTransferCli.exe 指定 Windows 构建的程序。
+--soak-seconds 600 和 --long-seconds 7200 分别指定两类长测的时长（秒）。
+--output artifacts/udp-stability/v2-validation-unique 指定本轮独立的报告目录。"""
 from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +21,7 @@ from v2_receiver import crc16,decode_bx
 ROOT=Path(__file__).resolve().parents[1]
 
 def validation_provenance(root):
-    """Hash the working files actually built, including untracked source files."""
+    """对实际工作区参与构建的文件计算哈希，包含尚未加入版本管理的源码。"""
     root=Path(root)
     existing=provenance(root)
     hashes=dict(existing['file_sha256'])
@@ -34,7 +32,7 @@ def validation_provenance(root):
     for name in ('CMakeLists.txt','CMakePresets.json','README.md','.gitignore'):
         path=root/name
         if path.is_file():hashes[name]=hashlib.sha256(path.read_bytes()).hexdigest()
-    # Normalize Windows separators before deriving one reproducible tree digest.
+    # 先统一 Windows 路径分隔符，使同一文件树在不同平台得到可复现的摘要输入。
     hashes={name.replace('\\','/'):value for name,value in hashes.items()}
     existing.update(file_sha256=hashes,source_sha256=hashlib.sha256(json.dumps(hashes,sort_keys=True).encode()).hexdigest(),
         scope='All working files under src/tests/tools/scripts/docs/resources, root CMake files/README/.gitignore; includes untracked source. Excludes artifacts/build/dist and Python caches.')
@@ -50,6 +48,7 @@ def _ledger_equal(s,r,module):
     lv,rv=ledger_values(left),ledger_values(right)
     return bool(lv and rv and lv==rv and lv['count']>0 and lv['count']==s.get('modules',{}).get(str(module),{}).get('built') and rv['count']==r.get('modules',{}).get(str(module),{}).get('completed'))
 
+# 根据用例的预期损失、完成计数与模块账本判断功能结果。主动注入永久丢失时需要使用相应的预期。
 def functional_check(name,s,r):
     reasons=[]
     if not s or not r:return False,['missing sender or receiver report']
@@ -175,7 +174,7 @@ def reject_case(sender,out,name,args,expected_reason=None):
     binary_before=binary_sha256(sender)
     p=subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=10,text=True,errors='replace')
     (directory/'output.log').write_text(p.stdout,encoding='utf-8')
-    # Missing executable/DLL is not evidence of a correct argument rejection.
+    # 只有应用本身拒绝非法参数才符合预期，找不到可执行文件或 DLL 不能算作参数校验成功。
     binary_after=binary_sha256(sender)
     passed=bool(binary_before and binary_before==binary_after and p.returncode==2 and p.stdout.strip() and (expected_reason is None or expected_reason.lower() in p.stdout.lower()))
     result={'name':name,'functional_pass':passed,'exit':p.returncode,'command':command,'directory':str(directory),'expected':'configuration rejection',
@@ -183,7 +182,7 @@ def reject_case(sender,out,name,args,expected_reason=None):
     write_json(directory/'result.json',result);print(json.dumps(result),flush=True);return result
 
 def replay_fixtures(out):
-    """Synthetic, byte-exact Rev.9 BX records; never claimed as device captures."""
+    """生成字节布局固定的 Rev.9 BX 合成回复，为回放测试提供参考样本。来源为程序生成。"""
     directory=Path(out)/'replay-fixtures';directory.mkdir(exist_ok=True)
     def bx(records):
         body=bytes([len(records)])+b''.join(records)+b'\0\0'
@@ -246,8 +245,8 @@ def main(argv=None):
         if a.qt_sender:
             for profile in profiles:record(run_case(a.qt_sender.resolve(),a.output,f'qt-normal-{profile}',profile,a.functional_seconds))
         if not a.skip_multiport:
-            # Separate source ports sharing a host/network do not multiply link capacity.
-            # This is explicitly a concurrent functional stress run, not a profile benchmark.
+            # 并发发送器即使使用不同源端口也共享主机和链路带宽。这一轮用于验证并发功能，
+            # 不能据此推断单条链路的性能档位。
             with ThreadPoolExecutor(max_workers=2) as pool:
                 futures=[pool.submit(run_case,a.sender,a.output,f'multiport-{i}','1g',a.functional_seconds) for i in (1,2)]
                 for future in futures:record(future.result())

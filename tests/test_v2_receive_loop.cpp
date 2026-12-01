@@ -27,8 +27,8 @@ void readFragment(Receiver &receiver, const Frame &frame, std::uint16_t index, s
           "in-order data produced unexpected immediate NACK");
 }
 
-// Compare the old polling order with the production receive loop on the same fragment sequence.
-// Time advances after fragment 64 while 79 more original datagrams are already readable.
+// 在完全相同的片序列上比较旧的轮询顺序和生产接收循环。第 64 片后推进虚拟时间，
+// 此时另有 79 个首发包已可读。
 ReceiveModuleStats runQueuedEpTail(bool previousOrder) {
     const auto frame = makeFrame(EpModule, 204800);
     check(frame.fragmentCount() == 143, "fixture must match the 200 KiB EP load");
@@ -81,9 +81,8 @@ void testQueuedOriginalTail() {
               << " -> " << after.completed << '\n';
 }
 
-// Continuous unrelated traffic at the three retry deadlines and the final expiry.
-// At the expiry boundary the otherwise identical run either queues the tail as the
-// 65th readable packet, or never supplies it.
+// 在三次补发时限及最终过期时刻持续注入无关流量。过期边界做两组对照：尾片已排在第 65 个可读位置，
+// 或尾片始终缺失。
 void testDeadlineWithBacklog(bool tailQueued) {
     std::uint64_t now = 100;
     Receiver receiver(false, [&] {
@@ -141,7 +140,7 @@ void testTimeBudgetAndStop() {
     bool stopped = false;
     unsigned reads = 0, polls = 0;
     ReceiveLoopStats loop;
-    // Each handled datagram consumes a whole time budget; continued readability permits one extra.
+    // 每个包的处理都耗尽一批的时间预算，套接字持续可读时只允许再服务一个额外批次。
     auto slowRead = [&] {
         ++reads;
         now += 600;
@@ -213,13 +212,13 @@ void testVirtualLoopback(std::size_t bytes, bool dropFirstTail) {
               "virtual link consumer received different frame bytes or identity");
     });
 
-    // One encoded DATA datagram in flight. NACKs go back through the native feedback decoder.
+    // 一次只模拟一个在途编码 DATA，NACK 则经过真实反馈解码路径返回发送方。
     rt::Bytes wire;
     auto submit = [&](const std::uint8_t *p, std::size_t size) {
         const auto data = decodeData(p, size);
         if (!(dropFirstTail && !data.retransmission && data.fragmentIndex + 1 == count))
             wire.assign(p, p + size);
-        return true; // an intentional link drop still completed at the sender
+        return true; // 此包在链路上被刻意丢弃，但发送端已经观察到本地发送完成。
     };
     auto feedback = [&](const std::vector<rt::Datagram> &packets) {
         for (const auto &packet : packets) {
@@ -257,7 +256,7 @@ void testVirtualLoopback(std::size_t bytes, bool dropFirstTail) {
         check(receiver.snapshot(now).modules[1].completed == 0,
               "lost tail must prevent completion");
         now += 2000;
-        service(); // idle timer delivers the NACK to the sender
+        service(); // 空闲定时器触发缺片请求，把 NACK 交回发送端。
         check(sender.step(now, submit, clock), "requested tail was not retransmitted");
         service();
     }
@@ -273,7 +272,7 @@ void testVirtualLoopback(std::size_t bytes, bool dropFirstTail) {
               << " fragments, " << rx.nackPackets << " NACK, " << tx.retransmissions
               << " retry, bytewise delivery verified\n";
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main() {
     try {

@@ -34,11 +34,13 @@ rt::Bytes ascii(const std::string &s) {
 void bodyCrc(rt::Bytes &b) {
     rt::writeLe16(b.data() + b.size() - 2, rt::aurora::crc16(b.data() + 6, b.size() - 8));
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main() {
     using namespace rt::aurora;
     try {
+        // 用已知 ASCII 和 CRC16 参考值验证算法本身，随后再测试编码和解码，
+        // 避免同一错误在往返中互相抵消。
         const std::string okay = "OKAY";
         const std::string vector = "123456789";
         require(crc16(reinterpret_cast<const std::uint8_t *>(okay.data()), okay.size()) == 0xa896,
@@ -46,6 +48,7 @@ int main() {
         require(crc16(reinterpret_cast<const std::uint8_t *>(vector.data()), vector.size()) ==
                     0xbb3d,
                 "independent CRC16 check");
+        // 在同一回复中组合不同工具状态，核对每类记录的长度和可用字段。
         Reply mixed;
         Tool valid;
         valid.handle = 10;
@@ -123,6 +126,7 @@ int main() {
         require(stream.pop(event) && event.kind == EventKind::Bx &&
                     event.reply.tools[0].frameNumber == 13 && !stream.pop(event),
                 "split binary with CR payload");
+        // 将两条完整 BX 回复拼接后每七字节喂入一次，验证分块边界与协议帧边界不重合时也能按序解出两帧。
         StreamDecoder chunked;
         auto first = generateSample(1, 8);
         auto second = generateSample(1, 16);

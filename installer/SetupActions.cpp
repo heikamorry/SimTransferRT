@@ -49,6 +49,7 @@ fs::path directory(MSIHANDLE install, const std::wstring &id) {
     });
 }
 
+// 安装前逐项检查目标位置，向交互向导和执行阶段提供一致的路径冲突判断。
 std::wstring locationError(MSIHANDLE install) {
     const auto folder = directory(install, L"INSTALLFOLDER");
     if (!folder.is_absolute() || folder == folder.root_path() ||
@@ -95,8 +96,8 @@ UINT inspectLocation(MSIHANDLE install, bool enforce) noexcept {
     return ERROR_INSTALL_FAILURE;
 }
 
-// Use Explorer's known folder in the interactive session. The token is queried
-// only to identify the shortcut owner and resolve a redirected AppData folder.
+// 使用交互会话中资源管理器的已知文件夹。查询令牌用于识别快捷方式所有者，
+// 并解析用户可能已重定向的 AppData 路径。
 void interactiveQuickLaunch(MSIHANDLE install) {
     DWORD buildSize = 32 * sizeof(wchar_t);
     wchar_t build[32]{};
@@ -136,7 +137,7 @@ void interactiveQuickLaunch(MSIHANDLE install) {
     checked(MsiSetPropertyW(install, L"SIMQUICKOWNER", sid));
     checked(MsiSetPropertyW(install, L"SIMQUICKAVAILABLE", L"1"));
 }
-} // namespace
+} // 匿名命名空间结束
 
 extern "C" __declspec(dllexport) UINT __stdcall LocateQuickLaunch(MSIHANDLE install) noexcept {
     try {
@@ -154,6 +155,7 @@ extern "C" __declspec(dllexport) UINT __stdcall LocateQuickLaunch(MSIHANDLE inst
     }
 }
 
+// 维护已有安装时从 MSI 读取功能选择，以便界面显示当前组件状态。
 extern "C" __declspec(dllexport) UINT __stdcall ReadFeatureChoices(MSIHANDLE install) noexcept {
     struct Choice {
         const wchar_t *feature;

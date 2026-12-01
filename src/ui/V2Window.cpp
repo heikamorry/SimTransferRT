@@ -141,6 +141,7 @@ void cell(QTableWidget *t, int r, int c, const QString &s) {
         t->setItem(r, c, new QTableWidgetItem(s));
 }
 
+// 接收线程将协议统计和视图资料交给 GUI。会话代号用于在重启接收后识别已经过期的界面消息。
 struct ReceiverUpdate {
     v2::ReceiverSnapshot snapshot;
     QString bindAddress;
@@ -171,8 +172,7 @@ class WidgetFramesReady final : public QEvent {
 using GuiReceiverSocket = AsioReceiverSocket;
 
 inline v2::Session::TransportFactory guiTransportFactory() {
-    // The GUI sender and receiver are hardwired to Boost.Asio. There is no
-    // runtime switch and no Qt socket in the V2 path.
+    // 界面收发固定使用 Boost.Asio。本工厂负责构造发送后端，V2 界面不需要 Qt 网络套接字。
     return [] {
         return makeAsioUdpTransport(true);
     };
@@ -183,6 +183,7 @@ QString routeKey(const v2::Config &c) {
            QString::number(c.targetPort);
 }
 
+// 将工具状态、毫米坐标、四元数和设备帧号整理为 GUI 模型，保留缺失、禁用及端口状态异常之间的区别。
 QJsonObject ndiDisplay(const aurora::Reply &reply) {
     QJsonArray rows;
     for (const auto &tool : reply.tools) {
@@ -208,6 +209,7 @@ QJsonObject ndiDisplay(const aurora::Reply &reply) {
     return {{"tools", rows}};
 }
 
+// 从 EP 负载中等步长抽取最多 256 个字节供预览。显示值直接来自原字节，未进行电生理信号标定。
 QJsonObject epDisplay(const v2::Frame &frame) {
     QJsonObject ep{{"format", QStringLiteral("字节值预览；不是已解码的真实电生理波形")}};
     {
@@ -228,7 +230,7 @@ QJsonObject displayReport(const ReceiverUpdate &update, QJsonObject view) {
         const auto key = i == 0 ? "ndi" : "ep";
         const auto &latest = snapshot.latest[i];
         auto item = view[key].toObject();
-        // Statistics snapshots can precede frames already delivered to the widgets.
+        // 统计快照可能早于最近已经呈现到控件的帧，合并报告时须保留两种观测各自的进度。
         if (update.final || !item.contains("frame_id") ||
             (latest.frame && latest.frame->frameId == item["frame_id"].toInteger()))
             item["stale"] = latest.stale || update.final;
@@ -314,8 +316,8 @@ class WaveView final : public QWidget {
         if (cachedSize_ != size() || cachedWave_.devicePixelRatio() != dpr)
             cachedWave_ = QImage();
         if (cachedWave_.isNull()) {
-            // A new value is painted directly. A partial repaint never rasterizes a full cache.
-            constexpr int maxPixels = 2 * 1024 * 1024; // One ARGB image, up to 8 MiB.
+            // 新数值直接绘制，局部重绘时避免重新生成整幅缓存。
+            constexpr int maxPixels = 2 * 1024 * 1024; // 一张 ARGB 图像的缓存上限为 8 MiB。
             const qreal w = std::ceil(width() * dpr);
             const qreal h = std::ceil(height() * dpr);
             if (event->region() != QRegion(rect()) || p.hasClipping() ||
@@ -335,8 +337,8 @@ class WaveView final : public QWidget {
             QPainter raster(&cachedWave_);
             paintWave(raster);
         }
-        // The line is inset by 10 x 15 logical pixels. Paint a fractional outer edge
-        // against the actual destination, then blit the cached opaque interior.
+        // 曲线和边界之间留出横向 10、纵向 15 个逻辑像素。先在实际目标上画带抗锯齿的边缘，
+        // 再复制不透明的缓存内部。
         const QRect interior(0, 0, width() - (width() * dpr != cachedWave_.width()),
                              height() - (height() * dpr != cachedWave_.height()));
         if (!interior.contains(event->region().boundingRect())) {
@@ -385,7 +387,7 @@ class WaveView final : public QWidget {
     QSize cachedSize_;
     QImage cachedWave_;
 };
-} // namespace
+} // 匿名命名空间结束
 
 struct V2Window::Impl {
     V2WindowRunOptions options;
@@ -598,7 +600,7 @@ QWidget *V2Window::createSendPage() {
     targets->addWidget(chip(QStringLiteral("< 1 ms"), QStringLiteral("采样与包间隔抖动")));
     targets->addStretch(1);
     auto *targetNote =
-        new QLabel(QStringLiteral("计时为 Windows 用户态观测；真实网卡出线时刻需独立验证。"));
+        new QLabel(QStringLiteral("计时为本机用户态观测；真实网卡出线时刻需独立验证。"));
     targetNote->setObjectName("muted");
     targetNote->setWordWrap(true);
     targets->addWidget(targetNote);
@@ -758,7 +760,7 @@ QWidget *V2Window::createReceivePage() {
 #else
     rl->addWidget(p_->toolsTable, 1);
 #endif
-    // Live coordinates change every frame. Content-based sizing repeatedly measures every tool.
+    // 坐标每帧都可能变化。固定列宽可避免根据单元格内容反复测量所有工具行。
     p_->toolsTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     const std::array<int, 7> toolColumnWidths{80, 110, 300, 340, 110, 110, 120};
     for (int i = 0; i < static_cast<int>(toolColumnWidths.size()); ++i)
@@ -948,6 +950,7 @@ void V2Window::setSenderControlsLocked(bool locked) {
     p_->post->setEnabled(locked);
 }
 
+// 界面使用与运行器相同的容量预检。如果选择了回放文件，先取文件实长估算两路同相发送时的最低占线时间。
 void V2Window::updateBudget() {
     try {
         const auto c = selectedConfig();
@@ -999,14 +1002,14 @@ void V2Window::startSending() {
         p_->baselineRun = QString::fromStdString(c.runId);
         p_->baselineConfig = c;
         p_->baselineGeneration = p_->receiverGeneration;
-        // A running receiver pins its peer. Keep the OS-selected source port on consecutive runs.
+        // 接收端在运行中锁定对端。连续发送会话应尽量复用系统上次分配的源端口，以便被同一接收端识别。
         if (c.commandPort)
             p_->autoPortKey.clear();
         p_->reusingAutoPort = !c.commandPort && p_->autoPortKey == routeKey(c);
         if (p_->reusingAutoPort)
             c.commandPort = p_->previousSourcePort;
-        // New-run display evidence has the same baseline as receive/consume counts.
-        // Keep last displayed IDs so the preceding run's stale view is not counted again.
+        // 新一轮的显示、接收和消费统计使用同一起点。保留上次显示的帧号，
+        // 避免把界面上残留的旧帧再算一次。
         p_->displayedFrames = {};
         p_->displayMaxDelayUs = {};
         p_->displayPeak = {};
@@ -1274,6 +1277,7 @@ void V2Window::refresh() {
         archiveRun();
 }
 
+// 唤醒事件只服务于创建它的接收会话。即使旧事件较晚抵达，也不能把旧数据送进新会话的控件。
 bool V2Window::event(QEvent *event) {
     if (event->type() == WidgetFramesReady::eventType()) {
         const auto &ready = *static_cast<const WidgetFramesReady *>(event);
@@ -1286,6 +1290,7 @@ bool V2Window::event(QEvent *event) {
     return QMainWindow::event(event);
 }
 
+// 在锁内交换待显示帧和快照，解锁后才更新控件、统计展示延迟。逐帧通知和定时刷新从同一批缓冲取数据。
 void V2Window::refreshReceiver(ui::WidgetFrameDrain drain, std::uint64_t drainWakeSequence) {
     const bool framesOnly = drain == ui::WidgetFrameDrain::FrameEvent;
     const auto refreshStarted = monotonicUs();
@@ -1433,8 +1438,9 @@ void V2Window::archiveRun() {
     if (!p_->archivePending)
         return;
     p_->archiveDueUs = monotonicUs() + 30000000;
-    const auto directory =
-        QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/v2-runs";
+    const auto directory = p_->options.archiveDirectory.isEmpty()
+        ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/v2-runs"
+        : p_->options.archiveDirectory;
     const auto id = p_->senderReport["run_id"].toString();
     if (id.isEmpty() || !QDir().mkpath(directory)) {
         p_->log->appendPlainText(QStringLiteral("自动归档失败，请手动导出当前报告。"));
@@ -1471,6 +1477,7 @@ void V2Window::exportReport() {
     }
 }
 
+// 把发送、接收和实际显示的观测合并为导出报告，保留各环节的计数，以便区分完整收帧与界面呈现。
 QJsonObject V2Window::reportForExport() const {
     const auto sender = p_->sending
                             ? QJsonDocument::fromJson(
@@ -1500,6 +1507,7 @@ QJsonObject V2Window::reportForExport() const {
     const auto receiverBind = rx["receiver_bind"].toString();
     const bool boundTarget =
         receiverBind == "0.0.0.0" || receiverBind == QString::fromStdString(c.targetIp);
+    // 联合报告须核对运行标识、接收会话代号、端点和观测时间，才能从累计计数中提取本轮的交付结果。
     const bool eligible =
         p_->baselineReady && !p_->sending && sender["finished"].toBool() &&
         p_->baselineRun == sender["run_id"].toString() &&
@@ -1551,7 +1559,7 @@ QJsonObject V2Window::reportForExport() const {
             if (!end || !start || !sent)
                 complete = false;
             else if (*end - *start != *sent)
-                agrees = false; // additive checksums wrap modulo 2^64
+                agrees = false; // 累加校验值按无符号 64 位自然回绕，跨轮差值也按相同模数计算。
         }
         const auto status = !complete || !*built ? QStringLiteral("not_tested")
                                                  : (agrees && count(sl["count"]) == built &&
@@ -1625,6 +1633,7 @@ void V2Window::closeEvent(QCloseEvent *event) {
     event->accept();
 }
 
+// 启停接收工作线程。工作线程独占套接字和协议重组器，需显示的数据经队列交给 GUI 线程。
 void V2Window::toggleReceiver() {
     if (p_->receiverRunning) {
         p_->receiverStop = true;
@@ -1766,12 +1775,13 @@ void V2Window::toggleReceiver() {
                     receiver.snapshot(now), bindAddressText, peerAddress, QStringLiteral("asio"),
                     port, peerPort, generation, now, rejectedSources, feedbackErrors, loop, final}};
                 std::lock_guard<std::mutex> lock(p_->receiverMutex);
-                p_->receiverLatest.swap(update); // Release the overwritten frame after unlocking.
+                // 解锁后再销毁刚被覆盖的帧，以免释放大缓冲区时阻塞接收路径。
+                p_->receiverLatest.swap(update);
             };
             auto sendFeedback = [&](const std::vector<Datagram> &packets) {
                 if (packets.empty())
                     return;
-                // One observation per generated group of NACKs. Data may belong to another frame.
+                // 每组新生成的 NACK 只观察一次套接字可读状态。可读的数据也可能属于另一帧。
                 const auto readable = socket.readableNow();
                 if (!readable.has_value())
                     ++loop.nackBatchesReadabilityUnknown;
@@ -1806,6 +1816,8 @@ void V2Window::toggleReceiver() {
                     return true;
                 }
                 const auto *bytes = buffer.data();
+                // 首个来源只有在完整通过 DATA 或 STATUS 解码后才可锁定。
+                // 本轮 NACK 也会回到这个实际源端点。
                 if (!pinned) {
                     try {
                         if (length < 8)
@@ -1854,4 +1866,4 @@ void V2Window::toggleReceiver() {
         p_->receiverRunning = false;
     });
 }
-} // namespace rt
+} // 命名空间 rt 结束

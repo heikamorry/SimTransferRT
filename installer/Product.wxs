@@ -81,6 +81,7 @@
         <Shortcut Id="LegacyShortcut" Name="$(Brand)" Target="[INSTALLFOLDER]bin\SimTransfer.exe" WorkingDirectory="PersonalFolder" Icon="AppIcon" />
       </Component>
     </DirectoryRef>
+    <!-- 核心程序是必装功能，命令行与快捷方式使用独立功能项，安装及维护时可以分别选择。 -->
     <Feature Id="Core" Title="主程序和三维预览" Level="1" AllowAbsent="no" AllowAdvertise="no">
       <ComponentGroupRef Id="CorePayload" />
       <ComponentRef Id="AppEntry" />

@@ -2,6 +2,7 @@
 
 namespace rt {
 namespace {
+// 在编译期生成八组查表值。每组对应一个字节在八字节块中的不同位置。
 constexpr auto makeTables() {
     std::array<std::array<std::uint32_t, 256>, 8> t{};
     for (std::uint32_t i = 0; i < 256; ++i) {
@@ -22,11 +23,12 @@ std::uint32_t le32(const std::uint8_t *p) noexcept {
     return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16) |
            (std::uint32_t(p[3]) << 24);
 }
-} // namespace
+} // 匿名命名空间结束
 
 std::uint32_t crc32(const std::uint8_t *p, std::size_t n) noexcept {
     std::uint32_t c = 0xFFFFFFFFu;
-    // Slicing-by-8 CRC32/IEEE, NOT SSE4.2 CRC32C. No unaligned native loads.
+    // 按八字节分块查表计算 IEEE CRC32，并用逐字节路径处理尾数。显式拼装小端字避免未对齐读取。
+    // SSE4.2 的 CRC32C 使用不同多项式。
     while (n >= 8) {
         const auto a = c ^ le32(p);
         const auto b = le32(p + 4);
@@ -41,4 +43,4 @@ std::uint32_t crc32(const std::uint8_t *p, std::size_t n) noexcept {
     }
     return c ^ 0xFFFFFFFFu;
 }
-} // namespace rt
+} // 命名空间 rt 结束

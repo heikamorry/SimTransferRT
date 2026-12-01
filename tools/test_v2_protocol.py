@@ -3,6 +3,7 @@ import unittest
 import zlib
 from v2_protocol import *
 
+# 独立核对 V2 的字节布局与容量边界，覆盖满载 DATA、短尾片、可拆分的 NACK 和不分片的 STATUS。
 class V2ProtocolTests(unittest.TestCase):
     def test_boundaries(self):
         for module in (1,2):
@@ -14,6 +15,7 @@ class V2ProtocolTests(unittest.TestCase):
                     p=decode_data(packet);self.assertLessEqual(len(packet),1472)
                     self.assertEqual((p.frag_cnt,p.frag_idx,p.module_id),(count,index,module));restored.extend(p.payload)
                 self.assertEqual(restored,frame)
+    # 同时检查最短 NACK 的 CRC 偏移以及超过单包下标容量时的拆包结果。
     def test_nack_erratum_and_split(self):
         packet=encode_nack(2,17,[0]);self.assertEqual(len(packet),26)
         self.assertEqual(decode_nack(packet).indices,(0,))

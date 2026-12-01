@@ -13,6 +13,7 @@ struct CounterObservation {
     bool reset = false;
 };
 
+// 按工具分别展开 32 位设备计数器。步长描述相邻物理采样的计数增量，可据此区分重复、跳采和重置。
 class CounterTracker {
   public:
     explicit CounterTracker(std::uint32_t increment = 8);
@@ -35,7 +36,7 @@ struct MappedTime {
     std::uint64_t errorBoundUs = 0;
 };
 
-// A verified external anchor is mandatory. Host reception time never establishes an anchor.
+// 只有提供经外部验证的“设备计数、公共时间”锚点才能进行映射。主机收包时间本身无法建立这个对应关系。
 class ClockMapping {
   public:
     void setVerifiedAnchor(std::uint64_t counter, std::uint64_t commonUs, double ticksPerSecond,
@@ -73,7 +74,7 @@ struct SourceSample {
     Bytes bytes;
     Reply reply;
     std::uint64_t hostReadyUs = 0;
-    std::optional<MappedTime> sourceTime; // absent for mixed counters/unverified clock
+    std::optional<MappedTime> sourceTime; // 工具计数不一致或时钟尚未校准时留空。
     std::vector<ToolObservation> toolTimes;
     bool newSourceFrame = false;
     bool semanticChange = false;
@@ -100,8 +101,7 @@ enum class SourceState {
     Tracking,
     Fault
 };
-// Implementations must enforce timeout and cancellation. Called exclusively by an acquisition
-// thread.
+// 由采集线程独占调用。具体交换函数须遵守传入的毫秒超时，并能响应停止信号，保证设备失联时仍可结束会话。
 using Exchange = std::function<Bytes(const std::string &, std::uint32_t timeoutMs,
                                      const std::atomic<bool> &stop)>;
 
@@ -173,4 +173,4 @@ class ReplaySource {
     std::size_t index_ = 0;
     SampleTracker tracker_;
 };
-} // namespace rt::aurora
+} // 命名空间 rt::aurora 结束

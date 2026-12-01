@@ -1,16 +1,7 @@
-"""Render the SimTransferRT application icon (Rod of Asclepius).
-
-The GUI draws the same mark with QPainter (src/ui/MedicalBackdrop.h). This
-script keeps the Windows .ico reproducible: it renders every size separately
-with a small-size stroke boost, then assembles a PNG-compressed ICO by hand so
-each entry can carry its own geometry.
-
-The same sizes are also written as PNG next to the .ico. Qt loads those through
-its built-in PNG reader, so the window/taskbar icon does not depend on the
-optional ICO image-format plugin being deployed.
-
-Usage: python tools/make_app_icon.py resources/app.ico
-"""
+"""渲染与 GUI 中 QPainter 蛇杖相同的标识。各尺寸分别绘制，小图适当加粗笔画，
+再组装成含多组 PNG 的 Windows ICO。
+各尺寸也另存 PNG，供 Qt 内置读取器加载窗口和任务栏图标。
+用法见 python tools/make_app_icon.py resources/app.ico。"""
 
 import math
 import struct
@@ -22,8 +13,7 @@ from PIL import Image, ImageDraw
 TEAL_TOP = (15, 124, 153)
 TEAL_BOTTOM = (10, 67, 88)
 INK = (240, 252, 255, 236)
-# 20 and 40 cover the 125% / 250% Windows title-bar sizes; QIcon picks the
-# nearest entry instead of rescaling a 16 or 32 pixel bitmap.
+# 20 和 40 像素分别适配 Windows 标题栏的 125% 和 250% 缩放，让 QIcon 直接选择合适图像，减少二次采样。
 SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
 
@@ -60,7 +50,7 @@ def render(size):
     cx = n * 0.5
     top = n * 0.5 - s * 0.44
     bottom = n * 0.5 + s * 0.46
-    # Fewer, wider coils at small sizes; the full coil only survives at 128+.
+    # 小图减少盘绕圈数并加粗轮廓，到 128 像素以上才使用完整曲线。
     if size <= 24:
         coils, amp_ratio, boost = 1.0, 0.205, 1.85
     elif size <= 32:

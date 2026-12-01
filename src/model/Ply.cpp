@@ -44,6 +44,7 @@ Type plyType(QString name) {
                                           : name.left(1).toUpper() + name.sliced(1));
 }
 
+// 先解析头部中元素和属性的顺序、数量及类型。后面的逐行读取按此布局决定每个值占用多少字节。
 Layout header(Cursor &c) {
     Layout l;
     auto start = c.p;
@@ -78,7 +79,7 @@ Layout header(Cursor &c) {
             }
             if (note.startsWith("TextureFile ", Qt::CaseInsensitive))
                 l.textures.append(note.sliced(12).trimmed());
-            // A comma introduces another metadata field only if a key and ':' or '=' follow.
+            // 只有逗号之后出现键名以及冒号或等号时，才开始新的元数据字段。普通值中的逗号予以保留。
             static const QString fieldValue =
                 QStringLiteral(R"(\s*[:=]\s*([^.;]+?)(?=[.;]|,\s*\w+\s*[:=]|$))");
             static const QRegularExpression units(QStringLiteral(R"(\bunits?)") + fieldValue,
@@ -166,6 +167,7 @@ QJsonArray bindings(const Layout &l) {
     return result;
 }
 
+// 为头部声明的每个属性建立到内部字段的绑定，让逐属性读取能同时保留坐标、拓扑和其余业务属性。
 void bind(Layout &l, Dataset &d) {
     const bool mapped = !l.extension.isEmpty();
     if (mapped) {
@@ -219,8 +221,7 @@ void bind(Layout &l, Dataset &d) {
         if (e.name == "vertex")
             group(e, d, {"x", "y", "z"}, "Points", "Points", "coordinates");
         if (e.name == "vertex" && !d.find("Points")) {
-            // Keep mixed-width coordinates in their original scalar columns; only the view
-            // interleaves them.
+            // 位宽不同的坐标轴保留各自原始标量列，仅在构造显示视图时交错排列，以免转换时丢失精度。
             QJsonArray coordinateIds;
             for (const QString &name : QStringList{"x", "y", "z"}) {
                 auto it =
@@ -431,8 +432,9 @@ Layout outputLayout(const Dataset &d) {
     l.raw += "end_header\n";
     return l;
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 按头部声明逐元素消费输入。变长属性先读长度，然后累积结束偏移，便于保留每行实际项数。
 Dataset readPly(const QByteArray &bytes, const Task &t) {
     Cursor c(bytes);
     auto l = header(c);
@@ -497,6 +499,7 @@ Dataset readPly(const QByteArray &bytes, const Task &t) {
                                 storeIndex(f.type, indexValue(p.type, temp),
                                            dst + k * width(f.type));
                         }
+                    // 每读完一行变长属性就记下累计项数。相邻结束偏移之差即该行长度，空行也能保留。
                     f.ends.push_back(f.size());
                 } catch (const Cancelled &) {
                     throw;
@@ -528,6 +531,7 @@ Dataset readPly(const QByteArray &bytes, const Task &t) {
     return d;
 }
 
+// 由数据集还原输出布局，并按元素和属性的原有映射取值，使点、面及附加属性能够一同写出。
 void writePly(QIODevice &out, const Dataset &d, const Task &t) {
     auto l = outputLayout(d);
     writeAll(out, l.raw);
@@ -586,4 +590,4 @@ void writePly(QIODevice &out, const Dataset &d, const Task &t) {
         }
     writeAll(out, buffer);
 }
-} // namespace rt::model
+} // 命名空间 rt::model 结束

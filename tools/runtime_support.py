@@ -1,4 +1,4 @@
-"""Local diagnostics only; never adds fields to the wire protocol."""
+"""诊断工具共用的进程、回环网络与文件辅助函数，测量结果只写入本机报告。"""
 from __future__ import annotations
 import ctypes
 import hashlib
@@ -13,8 +13,17 @@ import time
 from pathlib import Path
 
 
+def built_executable(build, name, subdir="src"):
+    """查找实际构建的可执行文件，兼容 Windows 扁平 Release 目录以及标准 CMake 构建和安装布局。"""
+    filename = name + (".exe" if os.name == "nt" else "")
+    for directory in (build, build / subdir, build / "bin"):
+        if (directory / filename).is_file():
+            return directory / filename
+    return build / filename
+
+
 def probe_udp_loopback():
-    """Measure local IPv4 UDP delivery in both directions using live, bound endpoints."""
+    """用持续绑定的两个 IPv4 UDP 端点双向发送并核对数据，用于判断当前环境能否实际交付本机回环报文。"""
     report = {"address": "127.0.0.1", "available": False, "exchanges": []}
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, \
@@ -52,6 +61,7 @@ def probe_udp_loopback():
     return report
 
 
+# 将整份 JSON 写好后再替换目标文件，避免监控程序读到半份报告。临时文件与目标位于同一目录。
 def atomic_json(path, value):
     path = Path(path)
     temporary = None
@@ -70,18 +80,16 @@ def atomic_json(path, value):
             try:
                 temporary.unlink()
             except OSError as cleanup_error:
-                # A temp cleanup failure must not replace the write/replace error.
+                # 删除临时文件出错时保留原来的写入或替换异常，便于定位最早的失败。
                 if primary_error is None:
                     raise
                 print(f'WARNING report temp cleanup failed: {temporary}: {cleanup_error}', file=sys.stderr)
 
 
 def configure_udp_connreset(sock, *, platform_name=None, winsock=None):
-    """Windows SDK 10.0.26100.0 um/MSWSock.h: _WSAIOW(IOC_VENDOR,12).
-    IOC_IN(0x80000000)|IOC_VENDOR(0x18000000)|12 = 0x9800000C.
-    Python 3.13 ioctl supports only RCVALL/KEEPALIVE_VALS/LOOPBACK_FAST_PATH;
-    call WSAIoctl explicitly. Success says nothing about peer availability.
-    """
+    """Windows SDK 10.0.26100.0 的 MSWSock.h 将控制码定义为 _WSAIOW(IOC_VENDOR,12)，结果为 0x9800000C。
+    Python 3.13 的 socket.ioctl 只支持部分命令，此处直接调用 WSAIoctl。
+    返回成功表示本地选项设置成功，对端是否可达仍须收发验证。"""
     platform_name = sys.platform if platform_name is None else platform_name
     result = dict(platform=platform_name, implementation='not_applicable',
                   status='not_applicable', error_code=None, control_code='0x9800000C')
@@ -90,7 +98,7 @@ def configure_udp_connreset(sock, *, platform_name=None, winsock=None):
     result['implementation'] = 'ctypes.Ws2_32.WSAIoctl'
     try:
         ws = winsock if winsock is not None else ctypes.WinDLL('Ws2_32.dll')
-        # SOCKET=UINT_PTR; BOOL/LONG and DWORD are 32-bit even on Windows x64.
+        # SOCKET 与指针等宽。在 Windows x64 上 BOOL、LONG 和 DWORD 仍为 32 位，ctypes 签名须分别指定。
         ws.WSAIoctl.argtypes = [ctypes.c_size_t, ctypes.c_uint32, ctypes.c_void_p,
                                ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
                                ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.c_void_p]

@@ -1,4 +1,4 @@
-"""Six-column V2 acceptance from paired reports; absence is never success."""
+"""将配对的 V2 发送和接收报告汇成六列验收表。证据不足时保留缺失状态，避免误判为通过。"""
 import argparse
 import json
 from pathlib import Path
@@ -19,6 +19,7 @@ def row(identifier,module,requirement,measurement,threshold,measured,status,reas
     return dict(id=identifier,module_id=module,requirement=requirement,measurement=measurement,
                 threshold=threshold,measured=measured,status=status,reason=reason)
 
+# 从接收端的实际重试次数和时间间隔生成判定行，没有重试样本时单独标记。
 def retry_timing_rows(module, stats):
     intervals = stats.get('retry_intervals') or {}
     timing = stats.get('request_lateness') or {}
@@ -63,8 +64,7 @@ def retry_timing_rows(module, stats):
     ]
 
 def build_acceptance(sender,receiver=None):
-    # Replace sender-only placeholders with receiver evidence, avoiding two
-    # contradictory verdicts for the same requirement in the joint table.
+    # 用接收端实测取代仅发送端报告中的占位行，确保同一项要求在联合表中只有一个结论。
     rows=[dict(r) for r in sender.get('acceptance',[]) if r.get('id') not in ('receiver_delivery','nack_timing','status_immediate','display')]
     paired=bool(receiver and sender.get('run_id') and sender.get('run_id')==receiver.get('run_id')
                 and sender.get('protocol_version')==receiver.get('protocol_version')==2)

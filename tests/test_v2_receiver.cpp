@@ -28,6 +28,7 @@ Nack unpack(const rt::Datagram &p) {
     return decodeNack(p.bytes.data(), p.size);
 }
 
+// 打乱新旧帧抵达顺序，并用环形帧号核对窗口淘汰。靠近整数回绕处也应遵守同一规则。
 void testOutOfOrderWindow(std::uint32_t newest) {
     Receiver r(false, [] {
         return 100u;
@@ -54,7 +55,7 @@ void testObservedGapDuringBatch() {
     const auto ep = make(2, 7, 1437);
     check(read(ep, 0).empty(), "ordinary data requests no immediate poll");
     now = 2200;
-    // EP tail is waiting in the same batch behind a genuine NDI gap.
+    // 同一批中 EP 的尾片仍在队列里，且排在一个真实的 NDI 缺口之后。
     const auto ndi = make(1, 1, 3000);
     auto feedback = read(ndi, 1);
     check(feedback.size() == 1 && unpack(feedback[0]).moduleId == 1 &&
@@ -65,7 +66,7 @@ void testObservedGapDuringBatch() {
     const auto stats = r.snapshot(now).modules[1];
     check(stats.completed == 1 && stats.nackRounds == 0, "no feedback for already queued EP tail");
     now = 12200;
-    // A newly observed NDI gap must not advance an older frame's retry timer.
+    // 新发现的 NDI 缺口只能触发对应的即时反馈，不能提前推进旧帧的重试定时器。
     feedback = read(make(1, 2, 3000), 1);
     check(feedback.size() == 1 && unpack(feedback[0]).frameId == 2,
           "only new first requests within batch");
@@ -97,7 +98,7 @@ void testQueuedOriginalTailAtThirdRoundExpiry() {
               "each round requests the missing EP tail");
     }
     now = 32100;
-    // Both packets are readable at expiry. The first exposes a real NDI gap.
+    // 过期边界两个包都已可读，第一个包暴露真实 NDI 缺片，用来检验后续包是否仍有机会完成重组。
     const auto ndi = encodeData(make(1, 1, 3000), 1);
     const auto gap = receiver.receiveAndPollObserved(ndi.bytes.data(), ndi.size, now);
     check(gap.size() == 1 && unpack(gap.front()).moduleId == 1,
@@ -157,9 +158,9 @@ void testFragmentOutcomes() {
     });
     const auto frame = make(2, 7, 3000);
     deliver(receiver, frame, 0, 100);
-    deliver(receiver, frame, 0, 110, true); // retry repeats a seen slot in an active frame
+    deliver(receiver, frame, 0, 110, true); // 补发重复了活动帧中已经收到的分片。
     check(receiver.poll(2100).size() == 1, "idle frame requests the missing tail");
-    deliver(receiver, frame, 1, 2200, true); // retry fills one slot before the original
+    deliver(receiver, frame, 1, 2200, true); // 补发在首发到达前先填上这个分片位置。
     deliver(receiver, frame, 1, 2201);
     deliver(receiver, frame, 2, 2202);
     deliver(receiver, frame, 1, 2203);
@@ -174,7 +175,7 @@ void testFragmentOutcomes() {
               stats.consumed == 1 && stats.firstTailIdle == 1 && stats.firstTailNewFrame == 0,
           "fragment outcomes reconcile with original receiver counters");
 
-    // Newer same-module frame discovers an incomplete older tail before the idle timer.
+    // 同模块的新帧先于空闲定时器暴露旧帧尾部的缺失。
     const auto partial = make(2, 8, 1437);
     deliver(receiver, partial, 0, 3000);
     deliver(receiver, make(2, 9, 1), 0, 3001);
@@ -248,7 +249,7 @@ void testBoundedExpiryHistory() {
               stats.fragmentOutcomes[0].accepted == 0 && stats.firstTailNewFrame == 0,
           "new session has fresh bounded diagnostic history");
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main() {
     try {

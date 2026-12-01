@@ -2,7 +2,7 @@
 #include "network/IUdpTransport.h"
 
 namespace rt {
-// Portable CLI/test adapter. Production Qt GUI uses QtUdpTransport with the SAME stream engine.
+// 原生 IPv4 UDP 后端封装 Winsock 或 POSIX 套接字。CLI 和测试可通过同一传输接口运行 V2 调度引擎。
 class NativeUdpTransport final : public IUdpTransport {
   public:
     NativeUdpTransport();
@@ -33,6 +33,7 @@ class NativeUdpTransport final : public IUdpTransport {
 
   private:
     struct Impl;
+    // 通过独占实现对象封装各平台的套接字句柄，使包含此头文件的调用者无需引入 Winsock 或 POSIX 定义。
     std::unique_ptr<Impl> p_;
 };
-} // namespace rt
+} // 命名空间 rt 结束

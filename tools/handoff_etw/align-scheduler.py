@@ -1,11 +1,10 @@
-"""Partition one app QPC window using target-thread ETW records."""
+"""根据目标线程的 ETW 事件划分应用 QPC 时间窗口，在来源、时钟与覆盖范围可核对时统计各线程状态所占时长。"""
 import argparse
 import csv
 import json
 from pathlib import Path
 
-# Documented classic Thread_V2 layout and the newer CSwitch/thread metadata
-# versions decoded in the captured Windows trace.
+# 这些布局对应经典 Thread_V2 事件，以及本次 Windows 跟踪中支持的较新 CSwitch 和线程元数据版本。
 SUPPORTED_VERSIONS = {
     "switch_in": {2, 5},
     "switch_out": {2, 5},

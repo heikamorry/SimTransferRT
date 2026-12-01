@@ -1,7 +1,6 @@
 #pragma once
 
-// Private snapshots shared by the runner and its report serializer.
-// Session's public interface is declared separately in Runner.h.
+// 这里定义发送会话与报告序列化共用的内部快照。对外的会话生命周期接口见 Runner.h。
 #include "v2/Engine.h"
 #include "v2/ProducerWait.h"
 #include <array>
@@ -10,6 +9,7 @@
 #include <string>
 
 namespace rt::v2::runner_detail {
+// 保存同一次运行的进程、线程和时钟锚点，供 ETW 工具对齐应用打点与系统调度事件。
 struct TraceClock {
     std::uint64_t processId = 0;
     std::uint64_t senderTid = 0;
@@ -19,6 +19,7 @@ struct TraceClock {
     std::uint64_t utcFiletime = 0;
 };
 
+// 分别统计每个生产线程的采样、构帧、跳过时隙及邮箱丢弃，便于定位损失发生在哪个阶段。
 struct SourceStats {
     ProducerWaitStats wait;
     std::uint64_t producerTid = 0;
@@ -92,6 +93,6 @@ struct State {
     std::uint64_t statusIngressPending = 0;
 };
 
-// Pure serialization of a published snapshot; no scheduler or socket access.
+// 只序列化已经发布的状态副本，生成报告时无需访问套接字或调用调度器。
 std::string report(const State &state);
-} // namespace rt::v2::runner_detail
+} // 命名空间 rt::v2::runner_detail 结束

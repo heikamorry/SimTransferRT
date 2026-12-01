@@ -49,6 +49,7 @@ void finish(Datagram &d) {
     writeLe32(d.bytes.data() + d.size - 4, crc32(d.bytes.data(), d.size - 4));
 }
 
+// 检查实际收包长度后再访问头尾。包尾保存的是此前全部字节的 CRC32。
 void check(const std::uint8_t *p, std::size_t n, std::uint8_t type, std::size_t minimum) {
     if (!p || n < minimum || n > MaxDatagram)
         throw ProtocolError("invalid datagram size");
@@ -57,8 +58,9 @@ void check(const std::uint8_t *p, std::size_t n, std::uint8_t type, std::size_t 
     if (crc32(p, n - 4) != readLe32(p + n - 4))
         throw ProtocolError("CRC32 mismatch");
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 根据分片下标在原始帧中定位负载，尾片取剩余长度。重传沿用原帧身份，只改变标志和随之变化的 CRC。
 Datagram encodeData(const Frame &f, std::uint16_t index, bool retry) {
     auto count = f.fragmentCount();
     if (index >= count)
@@ -92,6 +94,7 @@ DataPacket decodeData(const std::uint8_t *p, std::size_t n) {
     d.timestampUs = read64(p + 20);
     d.moduleMask = readLe32(p + 28);
     d.retransmission = (p[7] & 1) != 0;
+    // 用整帧长度反算片数及本片长度，拒绝声明长度与实际报文互相矛盾的组合。
     if (d.fragmentCount != fragmentCount(d.frameLength) || d.fragmentIndex >= d.fragmentCount)
         throw ProtocolError("invalid fragment geometry");
     const auto len = std::min(PayloadStep, std::size_t(d.frameLength) -
@@ -146,6 +149,7 @@ void validateRanges(const Nack &n, std::uint16_t count) {
             throw ProtocolError("NACK outside frame");
 }
 
+// 先排序去重，再将相邻下标合并为一个范围，让连续丢片在 V1 NACK 中只占一个表项。
 std::vector<Range> mergeIds(std::vector<std::uint16_t> ids) {
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -159,4 +163,4 @@ std::vector<Range> mergeIds(std::vector<std::uint16_t> ids) {
     }
     return out;
 }
-} // namespace rt
+} // 命名空间 rt 结束

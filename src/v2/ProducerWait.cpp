@@ -47,7 +47,7 @@ void ProducerStop::reset() {
 #ifdef _WIN32
     if (event_ && !ResetEvent(event_)) {
         CloseHandle(event_);
-        event_ = nullptr; // Subsequent sessions can still use the stop-aware condition variable.
+        event_ = nullptr; // 即使系统停止事件失效，后续会话仍可用能响应停止信号的条件变量等待。
     }
 #endif
     stopped_.store(false, std::memory_order_release);
@@ -55,8 +55,8 @@ void ProducerStop::reset() {
 
 bool ProducerStop::waitUntil(std::uint64_t targetUs) {
     std::unique_lock<std::mutex> lock(mutex_);
-    // Convert the remaining interval into the steady_clock domain. On Windows
-    // the slot's QPC epoch need not equal steady_clock's epoch.
+    // 先求剩余时长，再换算成 steady_clock 的截止点。
+    // Windows 上采样所用的 QPC 与 steady_clock 可能采用不同时间原点。
     const auto base = std::chrono::steady_clock::now();
     const auto now = rt::monotonicUs();
     if (now >= targetUs)
@@ -74,8 +74,8 @@ ProducerWait::ProducerWait(ProducerStop &stop, ProducerWaitStats &stats, unsigne
     if (leadCapUs < 80 || leadCapUs > 4000)
         throw std::invalid_argument("Sampling wake lead cap must be 80..4000 us");
     stats_.leadCapUs = std::min<std::uint64_t>(leadCapUs, 1000000u / hz / 8);
-    // Occasional millisecond wake delays recur even after many prompt returns.
-    // Reserve that margin on every slot, bounded to one eighth of the source period.
+    // 即使此前多次准时唤醒，系统仍可能偶发毫秒级延迟。每个时隙都预留提前量，
+    // 上限同时受配置和采样周期八分之一限制。
     stats_.leadFloorUs = std::min<std::uint64_t>(2000, stats_.leadCapUs);
     stats_.leadUs = stats_.leadFloorUs;
     stats_.backend = "condition_variable";
@@ -155,7 +155,7 @@ bool ProducerWait::until(std::uint64_t slotUs, std::uint64_t &sampledUs) {
             return false;
         }
         now = rt::monotonicUs();
-        // An early OS return must not turn the entire remaining period into a spin.
+        // 若系统提早返回，先继续可中断等待，避免将整个剩余采样周期都耗在自旋上。
         while (now < target) {
             ++stats_.earlyReturns;
             if (!stop_.waitUntil(target)) {
@@ -175,8 +175,8 @@ bool ProducerWait::until(std::uint64_t slotUs, std::uint64_t &sampledUs) {
             ++stats_.overshootGe1ms;
         if (now > slotUs)
             ++stats_.returnsPastSlot;
-        // Absorb observed wake lateness promptly; decay the lead over subsequent
-        // returns. A 16 us margin covers timer rearm/clock granularity.
+        // 遇到晚唤醒就及时增大下次的提前量，随后逐步衰减。额外保留 16 微秒，
+        // 覆盖重设定时器和时钟粒度带来的误差。
         const auto desired =
             std::clamp<std::uint64_t>(overshoot + 16, stats_.leadFloorUs, stats_.leadCapUs);
         if (desired >= stats_.leadUs)
@@ -187,6 +187,7 @@ bool ProducerWait::until(std::uint64_t slotUs, std::uint64_t &sampledUs) {
         ++stats_.spinOnly;
     else
         ++stats_.alreadyDue;
+    // 最后一小段等待反复读单调时钟，并随时检查取消信号。返回前重新打点，供调用者记录实际采样时刻。
     const auto spinBegin = now;
     while (now < slotUs && !stop_.flag().load(std::memory_order_acquire)) {
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
@@ -204,4 +205,4 @@ bool ProducerWait::until(std::uint64_t slotUs, std::uint64_t &sampledUs) {
     sampledUs = rt::monotonicUs();
     return true;
 }
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

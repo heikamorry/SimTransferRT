@@ -22,6 +22,7 @@ void Receiver::reset() {
     report_ = {};
 }
 
+// 每个模块仅保留最近 32 个已终结帧及原因，迟到片据此区分整帧已完成、过期或元数据冲突。
 void Receiver::retire(std::size_t module, std::uint32_t id, Retirement reason) {
     auto &history = state_[module].retired;
     history.push_back({id, reason});
@@ -38,6 +39,7 @@ void Receiver::expire(std::size_t module, const Assembly &a, ExpiryReason reason
     retire(module, a.frame.frameId, Retirement::Expired);
 }
 
+// 先登记传输层完整重组的帧。业务解析成功且帧号、时间戳允许推进时，才更新最新视图并通知消费者。
 void Receiver::complete(std::size_t module, Assembly &a, std::uint64_t now) {
     auto &stats = report_.modules[module];
     ++stats.completed;
@@ -49,9 +51,8 @@ void Receiver::complete(std::size_t module, Assembly &a, std::uint64_t now) {
     bool valid = true;
     try {
         if (module == 0 && decodeAurora_) {
-            // A single reply is the common NDI case. A model-to-BX object is a
-            // concatenated sequence; validate every frame and surface the last
-            // reply for the live tool table.
+            // 常规采样只有一条 BX 回复，模型转换结果可能串接多条。单条解码失败时按序验证每条回复，
+            // 并将最后一条交给实时工具表。
             try {
                 ndi = rt::aurora::decodeBx(a.frame.bytes);
             } catch (const rt::ProtocolError &) {
@@ -101,6 +102,8 @@ std::vector<rt::Datagram> Receiver::receiveAndPollObserved(const std::uint8_t *d
     return pollRequests(std::max(now, clock_()), observed);
 }
 
+// 解码入口分别处理 DATA 和 STATUS，并将意外收到的 NACK 单独计数。返回的可选模块号用于提示调用者，
+// 本次 DATA 是否新暴露了应立即请求的缺片。
 std::optional<std::uint8_t> Receiver::ingest(const std::uint8_t *data, std::size_t size,
                                              std::uint64_t now) {
     std::optional<std::uint8_t> observed;
@@ -155,6 +158,7 @@ std::optional<std::uint8_t> Receiver::ingest(const std::uint8_t *data, std::size
         auto found = std::find_if(module.active.begin(), module.active.end(), [&](const auto &a) {
             return a.frame.frameId == p.frameId;
         });
+        // 对尚未建档的帧按环形帧号检查接收窗口。窗口满时淘汰距离最新帧最远的未完成帧，并记录淘汰原因。
         if (found == module.active.end()) {
             const bool advancesWindow = !module.highest || rt::newerId(p.frameId, *module.highest);
             if (!advancesWindow && static_cast<std::uint32_t>(*module.highest - p.frameId) >= 4) {
@@ -202,6 +206,7 @@ std::optional<std::uint8_t> Receiver::ingest(const std::uint8_t *data, std::size
             found = std::prev(module.active.end());
             stats.highWaterFrames = std::max(stats.highWaterFrames, module.active.size());
         }
+        // 同一模块同一帧的帧长、片数和时间戳必须一致。发生冲突时终结整帧，防止混合两份内容。
         auto &a = *found;
         if (a.frame.bytes.size() != p.frameLength || a.seen.size() != p.fragmentCount ||
             a.frame.timestampUs != p.timestampUs) {
@@ -216,6 +221,8 @@ std::optional<std::uint8_t> Receiver::ingest(const std::uint8_t *data, std::size
             ++outcome.duplicate;
             return observed;
         }
+        // 分片直接写入“片号 × 单片负载”的位置。连续前缀只向前推进，
+        // 看到更高片号而前面尚有空位时可立即反馈。
         std::copy(p.payload.begin(), p.payload.end(),
                   a.frame.bytes.begin() + p.fragmentIndex * rt::PayloadStep);
         a.seen[p.fragmentIndex] = true;
@@ -242,6 +249,7 @@ std::optional<std::uint8_t> Receiver::ingest(const std::uint8_t *data, std::size
     return observed;
 }
 
+// 批末统一服务时间驱动的任务，即使当前没有任何数据包到达，遗漏的尾片也能触发请求。
 std::vector<rt::Datagram> Receiver::poll(std::uint64_t now) {
     return pollRequests(now, std::nullopt);
 }
@@ -258,6 +266,7 @@ std::uint64_t Receiver::nextDeadlineUs() const {
     return next;
 }
 
+// observedModule 指定只处理新观察到的缺片事件。普通定时轮询还可以推进尾片探测、后续请求与最终过期。
 std::vector<rt::Datagram> Receiver::pollRequests(std::uint64_t now,
                                                  std::optional<std::uint8_t> observedModule) {
     std::vector<rt::Datagram> packets;
@@ -286,6 +295,7 @@ std::vector<rt::Datagram> Receiver::pollRequests(std::uint64_t now,
                 ++i;
                 continue;
             }
+            // 第三轮请求发出后仍给对方一个补回机会。直到下一次到期仍未收齐，才把帧移出接收窗口。
             if (a.rounds == 3) {
                 expire(mi, a, ExpiryReason::RetryExhausted);
                 i = module.active.erase(i);
@@ -294,6 +304,8 @@ std::vector<rt::Datagram> Receiver::pollRequests(std::uint64_t now,
             Nack request;
             request.moduleId = static_cast<std::uint8_t>(mi + 1);
             request.frameId = a.frame.frameId;
+            // 已有尾部丢失证据时检查整帧，否则只请求最高已见片号之前的缺口，
+            // 避免把尚在正常发送的后续分片算作丢失。
             for (std::size_t index = 0; index < a.seen.size(); ++index)
                 if (!a.seen[index] && (a.tail || index <= a.highest))
                     request.indices.push_back(static_cast<std::uint16_t>(index));
@@ -309,6 +321,8 @@ std::vector<rt::Datagram> Receiver::pollRequests(std::uint64_t now,
                     stats.minRetryIntervalUs = interval;
                 ++stats.retryIntervalCount;
             }
+            // 一个 NACK 最多容纳 724 个下标。缺片多时拆成多个包，全部发起后只增加一轮请求，
+            // 下一轮从当次请求时刻起等待 10 毫秒。
             for (std::size_t start = 0; start < request.indices.size(); start += 724) {
                 Nack part;
                 part.moduleId = request.moduleId;
@@ -330,6 +344,8 @@ std::vector<rt::Datagram> Receiver::pollRequests(std::uint64_t now,
     return packets;
 }
 
+// 以最新消费的 NDI 帧为基准，在最近消费的 EP 帧中查找时间戳最接近的一帧。
+// 同时按主机完成时间判断视图是否陈旧。
 ReceiverSnapshot Receiver::snapshot(std::uint64_t now) const {
     auto result = report_;
     for (std::size_t mi = 0; mi < 2; ++mi) {
@@ -508,4 +524,4 @@ std::string receiverJson(const ReceiverSnapshot &s) {
     o << "]}";
     return o.str();
 }
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

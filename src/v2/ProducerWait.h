@@ -6,7 +6,7 @@
 #include <mutex>
 
 namespace rt::v2 {
-// A persistent stop signal is shared by both producers. Only reset it after joining them.
+// 两个生产线程共用一个持续有效的停止信号。必须等两者都退出并 join 后再重置，防止其中一个错过停止请求。
 class ProducerStop {
   public:
     ProducerStop();
@@ -63,7 +63,7 @@ class ProducerWait {
     ~ProducerWait();
     ProducerWait(const ProducerWait &) = delete;
     ProducerWait &operator=(const ProducerWait &) = delete;
-    // On success sampledUs is the observed time at or after the original slot.
+    // 返回成功时 sampledUs 写入实际观测到的主机时刻，等于或稍晚于最初设定的采样时隙。
     bool until(std::uint64_t slotUs, std::uint64_t &sampledUs);
 
   private:
@@ -75,4 +75,4 @@ class ProducerWait {
     int previousPriority_ = 0;
 #endif
 };
-} // namespace rt::v2
+} // 命名空间 rt::v2 结束

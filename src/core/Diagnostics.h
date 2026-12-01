@@ -4,6 +4,7 @@
 #include <cstdint>
 
 namespace rt {
+// 各项耗时均以微秒记录。count 也用于区分尚无观测和确实测到零耗时。
 struct Distribution {
     std::uint64_t count = 0;
     std::uint64_t maxUs = 0;
@@ -14,8 +15,8 @@ struct Distribution {
     std::uint64_t p999Us = 0;
 };
 
-// All observations; quantiles are 100us bucket upper bounds, capped at the
-// exact maximum for the overflow bucket. Fixed storage, no hot-path allocations.
+// 固定直方图收集每次观测，采样路径无需分配内存。普通桶宽 100 微秒，分位数取所在桶的上界，
+// 但最多取实际最大值。落在溢出桶的分位数直接返回实际最大值。
 class TimingHistogram {
   public:
     void add(std::uint64_t us, std::uint64_t limit = UINT64_MAX) {
@@ -36,6 +37,7 @@ class TimingHistogram {
     std::uint64_t max_ = 0;
     std::uint64_t over_ = 0;
 
+    // 从小到大累加桶内样本数，找到覆盖目标排名的第一个桶。空直方图返回零。
     std::uint64_t quantile(unsigned p, unsigned denominator = 100) const {
         if (!count_)
             return 0;
@@ -61,4 +63,4 @@ struct StageProfile {
         maxUs = std::max(maxUs, us);
     }
 };
-} // namespace rt
+} // 命名空间 rt 结束

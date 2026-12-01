@@ -11,6 +11,7 @@ from unittest.mock import patch
 from run_release_loopback import run_diagnostic_first
 
 
+# 在临时目录写入模拟诊断报告，覆盖何时放行正式长测、何时应在诊断阶段结束。
 class DiagnosticFirst(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -38,6 +39,7 @@ class DiagnosticFirst(unittest.TestCase):
                 result = run_diagnostic_first(self.args, self.output / "build", self.output)
             return result, [call.args[0] for call in launch.call_args_list], output.getvalue()
 
+    # 只有能确认同一轮 NDI 和 EP 都已接收，才应从带跟踪的诊断段进入正式测量。
     def test_formal_after_measured_diagnostic(self):
         for diagnostic_code, formal_code in ((2, 0), (0, 2), (2, 1)):
             with self.subTest(diagnostic_code=diagnostic_code, formal_code=formal_code):

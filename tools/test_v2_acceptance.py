@@ -12,6 +12,7 @@ def reports():
 def verdict(sender,receiver,identifier):
     return next(row['status'] for row in build_acceptance(sender,receiver)['acceptance'] if row['id']==identifier and row['module_id']==1)
 
+# 用成对的收发报告验证各项验收结论要求的证据，包括端点匹配、业务消费以及重试时序。
 class V2AcceptanceEvidenceTests(unittest.TestCase):
     def test_complete_evidence(self):
         s,r=reports()
@@ -36,6 +37,7 @@ class V2AcceptanceEvidenceTests(unittest.TestCase):
         self.assertEqual(verdict(s,r,'joint_delivery'),'not_tested')
         s,r=reports();r['run_id']='other'
         self.assertEqual(verdict(s,r,'joint_delivery'),'not_tested')
+    # 构造同时含有过早和较晚重试的分布，确保只查看最大值时会漏掉的违规仍可被检出。
     def test_early_retry_cannot_hide_behind_maximum(self):
         s,r=reports();r['modules']['1']['retry_intervals']['min_us']=9000
         self.assertEqual(verdict(s,r,'receiver_retry_timing'),'fail')

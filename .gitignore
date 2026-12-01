@@ -13,7 +13,7 @@ receiver-report.json
 local-report.json
 received.bin
 
-# Local credentials and environment overrides
+# 本机凭据和环境覆盖配置只在开发机使用。
 .env
 .env.*
 !.env.example
@@ -22,13 +22,13 @@ received.bin
 *.pfx
 *.p12
 
-# Local diagnostic evidence and source/build snapshots; never overwrite old runs.
+# 诊断证据和源码、构建快照按次保留在本机，避免把临时采集物纳入版本管理。
 /artifacts/asio/
 /artifacts/udp-diagnostics/
 /artifacts/udp-diagnostics-*.zip
 /artifacts/udp-stability/
 /artifacts/udp-stability-*.zip
 
-# Local GUI/plugin output, not project source or versioned validation summaries.
+# 运行 GUI 或加载插件时产生的日志和报告单独忽略，已纳入版本管理的验证摘要仍随项目保存。
 /PkgExplorerPlugin.dll.log
 /sim-rt-report*.json

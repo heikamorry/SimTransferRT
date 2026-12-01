@@ -1,4 +1,4 @@
-"""Exercise WPR handoff file ownership without starting ETW or requesting elevation."""
+"""用模拟收集器验证 WPR 交接文件的所有权和清理行为，无需启动 ETW 或提升权限。"""
 import uuid
 import importlib.util
 import os

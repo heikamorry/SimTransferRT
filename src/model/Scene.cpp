@@ -5,6 +5,9 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QOpenGLContext>
+#ifdef SIM_VTK_GLES
+#include <QOpenGLExtraFunctions>
+#endif
 #include <QPalette>
 #include <QShowEvent>
 #include <QScopeGuard>
@@ -34,8 +37,8 @@
 
 namespace rt::model {
 namespace {
-// VTK 9.4 checks the OpenGL error state before it asks Qt to make the context
-// current. Both UI commands and the camera interactor can render outside paintGL.
+// VTK 9.4 在要求 Qt 激活上下文之前就检查 OpenGL 错误。
+// 界面命令和相机交互也可在 paintGL 之外触发渲染，因此这里先确保上下文就绪。
 class QtRenderWindow final : public vtkGenericOpenGLRenderWindow {
   public:
     static QtRenderWindow *New();
@@ -48,6 +51,45 @@ class QtRenderWindow final : public vtkGenericOpenGLRenderWindow {
                 this->Superclass::Render();
         }
     }
+
+#ifdef SIM_VTK_GLES
+    int GetColorBufferSizes(int *rgba) override {
+        if (!rgba || !this->GetInitialized())
+            return this->Superclass::GetColorBufferSizes(rgba);
+
+        this->MakeCurrent();
+        auto *context = QOpenGLContext::currentContext();
+        std::fill_n(rgba, 4, 0);
+        if (!context || !this->IsCurrent())
+            return 0;
+        auto *gl = context->extraFunctions();
+        if (gl->glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            return 0;
+
+        // OpenGL ES 默认帧缓冲使用 GL_BACK，Qt 控件自己的帧缓冲却使用颜色附件。
+        // 需适配 VTK 9.4.2 对 GL_BACK_LEFT 的请求。
+        GLint framebuffer = 0, attachment = GL_BACK;
+        gl->glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+        if (framebuffer) {
+            gl->glGetIntegerv(GL_DRAW_BUFFER0, &attachment);
+            if (attachment == GL_NONE)
+                attachment = GL_COLOR_ATTACHMENT0;
+        }
+        GLint type = GL_NONE;
+        gl->glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, attachment,
+                                                 GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+        if (type == GL_NONE)
+            return 0;
+        constexpr GLenum sizeQueries[]{GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,
+                                       GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
+                                       GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE,
+                                       GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE};
+        for (int i = 0; i < 4; ++i)
+            gl->glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, attachment,
+                                                     sizeQueries[i], &rgba[i]);
+        return rgba[0] + rgba[1] + rgba[2] + rgba[3];
+    }
+#endif
 };
 
 vtkStandardNewMacro(QtRenderWindow);
@@ -129,8 +171,9 @@ void makeTracking(const Dataset &d, Display &display) {
     display.axes->SetLines(lines);
     display.axes->GetCellData()->SetScalars(colors);
 }
-} // namespace
+} // 匿名命名空间结束
 
+// 把数据集投影为 VTK 可显示的几何。分列存储的坐标只在视图中合成，预览时省略的点不会改写原模型。
 Display makeDisplay(const Dataset &d, const Task &t) {
     Display result;
     if (d.tracking) {
@@ -177,6 +220,7 @@ Display makeDisplay(const Dataset &d, const Task &t) {
                 ++result.hiddenPoints;
                 continue;
             }
+            // 过滤无效坐标后建立旧点号到显示点号的映射，后续构造单元连接时可以引用正确的显示顶点。
             remap[i] = vtkIdType(keep.size());
             keep.push_back(i);
         }
@@ -274,8 +318,7 @@ struct Scene::Impl {
 };
 
 Scene::Scene(QWidget *parent) : QWidget(parent), p(std::make_unique<Impl>()) {
-    // The OpenGL surface is translucent on some drivers. Paint the same colour
-    // underneath so the window watermark cannot bleed into the 3D view.
+    // 部分驱动将 OpenGL 表面按半透明合成，因此先在下方填同色背景，避免窗口水印透进三维视图。
     setAutoFillBackground(true);
     QPalette opaque = palette();
     opaque.setColor(QPalette::Window, QColor(183, 213, 234));
@@ -298,8 +341,7 @@ Scene::Scene(QWidget *parent) : QWidget(parent), p(std::make_unique<Impl>()) {
             p->composeStartedUs = 0;
         }
     });
-    // The viewport is the flexible part of the panel: it must yield space to the
-    // BX table instead of forcing the whole panel past the splitter height.
+    // 视口承担面板尺寸变化时的伸缩，为 BX 工具表留出空间，避免整个面板超过分隔器高度。
     p->widget->setMinimumSize(0, 0);
     p->widget->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     layout->addWidget(p->widget);
@@ -358,15 +400,20 @@ QJsonObject Scene::timingReport() const {
                        {"widget_context_swap_interval", QJsonValue::Null}};
     if (const auto *native = window()->windowHandle(); native && native->handle())
         report["top_level_window_swap_interval"] = native->format().swapInterval();
-    if (p->widget && p->widget->isValid())
-        report["widget_context_swap_interval"] = p->widget->context()->format().swapInterval();
+    if (p->widget && p->widget->isValid()) {
+        const auto *context = p->widget->context();
+        const auto format = context->format();
+        report["widget_context_swap_interval"] = format.swapInterval();
+        report["widget_context_api"] = context->isOpenGLES() ? "OpenGL ES" : "OpenGL";
+        report["widget_context_major"] = format.majorVersion();
+        report["widget_context_minor"] = format.minorVersion();
+    }
     return report;
 }
 
 void Scene::showEvent(QShowEvent *event) {
     QWidget::showEvent(event);
-    // Refresh data that arrived while the viewport was hidden or minimized.
-    // Rendering stays on the GUI thread after Qt has exposed its OpenGL widget.
+    // 窗口隐藏或最小化期间可能收到新数据。等 Qt 的 OpenGL 控件可见后，再在 GUI 线程补绘。
     QMetaObject::invokeMethod(
         this,
         [this] {
@@ -399,8 +446,7 @@ void Scene::showData(const Display &display, Snapshot source, bool live) {
         if (p->axesActor)
             vtkPolyDataMapper::SafeDownCast(p->axesActor->GetMapper())->SetInputData(display.axes);
         p->source = std::move(source);
-        // Keep the live camera and GPU objects. Replacing mapper input updates
-        // positions without tearing down graphics resources for every BX object.
+        // 实时 BX 更新保留相机和 GPU 对象，只替换映射器输入，避免每个网络对象都引起图形资源拆建。
         if (!hadPoints) {
             p->renderer->ResetCamera();
             p->renderer->GetActiveCamera()->Zoom(0.9);
@@ -452,7 +498,7 @@ void Scene::showData(const Display &display, Snapshot source, bool live) {
         camera->SetFocalPoint(0, 0, 0);
         camera->SetViewUp(0, 0, 1);
         p->renderer->ResetCamera();
-        camera->Zoom(0.9); // keep a margin so extreme points are not on the edge
+        camera->Zoom(0.9); // 留出相机视野边距，使最外围的点也完整可见。
     }
     p->renderer->ResetCameraClippingRange();
 }
@@ -481,6 +527,10 @@ void Scene::select(int field, int rep) {
         auto m = vtkPolyDataMapper::SafeDownCast(a->GetMapper());
         m->ScalarVisibilityOff();
         a->GetProperty()->LightingOn();
+#ifdef SIM_VTK_GLES
+        a->GetProperty()->SetAmbient(0.0);
+        a->GetProperty()->SetDiffuse(1.0);
+#endif
         a->GetProperty()->SetRepresentation(rep == 1   ? VTK_POINTS
                                             : rep == 2 ? VTK_WIREFRAME
                                                        : VTK_SURFACE);
@@ -517,7 +567,13 @@ void Scene::select(int field, int rep) {
         m->ScalarVisibilityOn();
         if (field == -1) {
             m->SetColorModeToDirectScalars();
+#ifdef SIM_VTK_GLES
+            // VTK 9.4.2 的 GLES 映射器关闭光照后会跳过材质和透明度参数。只使用环境光以保留顶点 RGBA。
+            a->GetProperty()->SetAmbient(1.0);
+            a->GetProperty()->SetDiffuse(0.0);
+#else
             a->GetProperty()->LightingOff();
+#endif
         } else {
             m->SetColorModeToMapScalars();
             m->SetArrayComponent(0);
@@ -530,4 +586,4 @@ void Scene::select(int field, int rep) {
     }
     render();
 }
-} // namespace rt::model
+} // 命名空间 rt::model 结束

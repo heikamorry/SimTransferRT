@@ -1,11 +1,7 @@
-"""Render the combo/spin arrow glyphs used by resources/styles/light.qss.
-
-Qt stylesheets cannot draw CSS triangles (a zero-size box with borders renders
-as a filled rectangle), and the native arrows disappear as soon as a subcontrol
-is styled. Ship small black chevrons instead, at 1x and 2x.
-
-Usage: python tools/make_ui_arrows.py resources/icons
-"""
+"""绘制 light.qss 使用的下拉和微调箭头。Qt 样式表的零尺寸边框会画成实心矩形，
+子控件一旦设置样式也不再显示系统箭头。
+因此按普通和双倍像素密度各生成一份黑色折线图形。
+用法见 python tools/make_ui_arrows.py resources/icons。"""
 
 import sys
 from pathlib import Path

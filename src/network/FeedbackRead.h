@@ -12,8 +12,8 @@
 #include <array>
 
 namespace rt {
-// Both production adapters own a nonblocking IPv4 UDP socket. Read the OS
-// result directly so a failed feedback read cannot look like an empty queue.
+// 两个发送后端都从非阻塞 IPv4 套接字直接读取反馈。遇到暂时无数据或调用被中断时返回 Empty，
+// 其他读取错误须保留。
 #ifdef _WIN32
 using FeedbackSocket = SOCKET;
 #else
@@ -39,8 +39,8 @@ inline ReceiveOutcome readUdpFeedback(FeedbackSocket socket, IncomingDatagram &o
             error = "Winsock feedback receive error " + std::to_string(code);
             return ReceiveOutcome::Error;
         }
-        // Winsock copied the prefix and discarded the rest of this datagram.
-        // The extra byte preserves the oversized length for protocol rejection.
+        // Winsock 已复制能容纳的前缀并丢弃超长报文的余部。保留额外一个字节的长度，
+        // 使协议层能识别越界报文。
         size = static_cast<int>(buffer.size());
 #else
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
@@ -59,4 +59,4 @@ inline ReceiveOutcome readUdpFeedback(FeedbackSocket socket, IncomingDatagram &o
     out.sourcePort = ntohs(source.sin_port);
     return ReceiveOutcome::Received;
 }
-} // namespace rt
+} // 命名空间 rt 结束

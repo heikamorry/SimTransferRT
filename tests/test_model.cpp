@@ -53,7 +53,7 @@ template <class T> T at(const Field &f, int i) {
     std::memcpy(&v, f.data.constData() + i * sizeof(T), sizeof v);
     return v;
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
@@ -74,6 +74,7 @@ int main(int argc, char **argv) {
     auto read = [&](QString file) {
         return load(fixtures.filePath(file), {});
     };
+    // 既回读导出的目标文件，也回读本次 HDF5 过程档案。比较字段及来源摘要，防止仅能打开文件却丢了内容。
     auto round = [&](Snapshot data, QString format) {
         auto file =
             temp.filePath(QUuid::createUuid().toString(QUuid::WithoutBraces) + "." + format);
@@ -90,6 +91,7 @@ int main(int argc, char **argv) {
             require(job["outputFileSHA256"] == fileHash(file, {}), "output hash");
         return file;
     };
+    // 用含异构属性的 PLY 检查几何之外的细节，包括同名点/单元字段、精度与多边形顶点顺序。
     test("PLY precisions, RGBA, signed zero, UV, normals, point/cell homonyms, polygon order", [&] {
         auto d = read("surface.ply");
         auto p = d->find("Points");
@@ -220,6 +222,7 @@ int main(int argc, char **argv) {
                 round(d, "vtp");
         }
     });
+    // 多个 Piece 即使都带坐标，也要分别保留数据与身份。同时覆盖不能表达该组织方式的目标格式。
     test("piece identity preserved; non-PolyData identified", [&] {
         auto d = read("pieces.vtp");
         require(d->pieces() == 2 && at<float>(*d->find("Points", 1), 0) == 4, "pieces");
@@ -380,6 +383,8 @@ int main(int argc, char **argv) {
         sample.tools = {tool};
         sample.systemStatus = 0;
         const auto encoded = rt::aurora::encodeBx(sample);
+        // 对照固定的 53 字节参考样本检查工具记录、浮点位置和 CRC。
+        // 往返成功本身无法排除编码器与解码器犯了同一个错。
         const QByteArray golden =
             QByteArray::fromHex("C4A52D003043010A010000803F0000000000000000000000000000803F"
                                 "000000400000404000000000310000000800000000000439");

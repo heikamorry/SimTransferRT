@@ -1,0 +1,4 @@
+# 读取 Debug 配置或构建流程重新生成的编译数据库。标准、
+# 宏和依赖头文件仍以 CMake 为编译单元生成的命令为准。
+CompileFlags:
+  CompilationDatabase: build/windows-debug

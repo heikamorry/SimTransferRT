@@ -1,5 +1,5 @@
 @echo off
-rem Intentionally no SETLOCAL: caller needs the activated environment.
+rem 调用方随后还要使用激活的 MSVC 和 Qt 环境，所以这里直接修改调用方的环境作用域。
 if not defined QT_PREFIX set "QT_PREFIX=C:\Qt\6.12.0\msvc2022_64"
 if not defined VS_BUILD_TOOLS set "VS_BUILD_TOOLS=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools"
 if not exist "%VS_BUILD_TOOLS%\VC\Auxiliary\Build\vcvars64.bat" (

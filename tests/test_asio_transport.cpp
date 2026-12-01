@@ -39,6 +39,7 @@ rt::IncomingDatagram readOne(rt::IUdpTransport &socket) {
     throw std::runtime_error("loopback datagram not received");
 }
 
+// 分别申请合适、过大及重叠的操作存储，核对内置块命中、回退与归还后复用。
 void operationStorageFallbacks() {
     rt::AsioOperationStorage first;
     rt::AsioOperationStorage second;
@@ -120,7 +121,7 @@ void completionPool(bool reuse) {
             refused = true;
         }
         require(refused, "an open transport must retain its live associated allocator");
-        // Destroy with both an inline and a fallback operation still outstanding.
+        // 析构时刻意保留两个未结束操作，各占用内置块和回退分配，检验取消回调不会访问已释放内存。
         const auto port = sender->localPort();
         sender.reset();
         auto replacement = rt::makeAsioUdpTransport(false);
@@ -146,7 +147,7 @@ void roundTrip(bool async, bool reuse = false) {
                     rt::SendDisposition::Complete,
                 "sync send");
     } else {
-        // The engine polls while idle, including before its first submission.
+        // 首次提交前引擎也可能空闲轮询，空池必须能正常返回。
         rt::SendCompletion idleCompletion;
         require(!sender->pollCompletion(idleCompletion), "idle completion queue is empty");
         std::vector<rt::SendCompletion> done;
@@ -172,7 +173,7 @@ void roundTrip(bool async, bool reuse = false) {
         require(received.bytes == payload && received.sourcePort == sender->localPort(),
                 "payload and source port preserved");
     }
-    // Backpressure must not be reported as success and must leave the socket usable.
+    // 背压不能计为发送成功。资源释放后同一套接字还应能接纳新报文。
     std::vector<std::uint8_t> big(1400, 0x5a);
     std::size_t accepted = 0;
     std::size_t pressured = 0;
@@ -239,7 +240,7 @@ void oversizedReceiverDatagram() {
     peer->open(config(0, 1));
     rt::AsioReceiverSocket receiver(0x7f000001, 0);
 
-    // Discover the receiver's ephemeral port through its feedback socket.
+    // 接收端绑定系统分配的临时端口，先发反馈，由其实际源端口确定后续测试报文的目的端口。
     rt::Datagram probe;
     probe.size = 1;
     require(receiver.sendFeedback(probe, 0x7f000001, peer->localPort()), "receiver probe");
@@ -274,7 +275,7 @@ void oversizedReceiverDatagram() {
                 std::equal(normal.begin(), normal.end(), buffer.begin()),
             "normal receiving must continue after an oversized datagram");
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main(int argc, char **argv) {
     try {

@@ -3,8 +3,13 @@
 #include "protocol/Checksum.h"
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <utility>
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#endif
 using namespace rt::v2;
 
 namespace {
@@ -22,6 +27,7 @@ PreparedPtr make(unsigned module, unsigned id, std::size_t n = 1437, std::uint64
     return prepareFrame(std::move(f), sampled, sampled, sampled);
 }
 
+// 用同一静态 EP 负载跨帧取包，与逐帧编码结果比较，检查复用模板时帧号、时间戳及包尾 CRC 的一致性。
 void testStaticEpPayload() {
     for (const std::size_t n :
          {std::size_t(1), 2 * rt::PayloadStep, rt::PayloadStep + 1, std::size_t(1) << 20}) {
@@ -37,7 +43,7 @@ void testStaticEpPayload() {
                 "EP frames must share immutable packet storage");
         require(beforeWrap->payload->crc == rt::crc32(frame.bytes),
                 "EP template payload ledger CRC");
-        // Revisit the old frame after a later sample, just as cached retransmissions do.
+        // 在产生更新的样本后再次访问旧帧，模拟发送器根据缓存为先前帧补发。
         for (const auto &prepared : {afterWrap, beforeWrap}) {
             frame.frameId = prepared->frameId;
             frame.timestampUs = prepared->timestampUs;
@@ -96,6 +102,7 @@ void testPriority() {
     require(p.moduleId == 2 && p.retransmission, "retry correct module");
 }
 
+// 用延迟返回的传输完成事件区分提交与完成，检查等待期间的状态、最终计数及停止行为。
 void testDelayedCompletion() {
     struct Delayed : rt::IUdpTransport {
         std::uint64_t token = 0;
@@ -212,6 +219,7 @@ void testBudget() {
     }
 }
 
+// 将缓存推到淘汰边界后停止引擎，检查未发分片与不能再兑现的补发请求如何记账。
 void testCacheStopAndLate() {
     Config c;
     Engine e(c);
@@ -257,6 +265,35 @@ void testPreflight() {
     c.pathLimitMbps = 50;
     require(effectiveMbps(c) == 50, "path lower cap wins");
 }
+
+#ifdef __linux__
+void testLinuxLink() {
+    Config config;
+    config.targetIp = "127.0.0.2";
+    config.bindIp = "0.0.0.0";
+    const auto loop = observeLink(config);
+    require(loop.loopback && !loop.physical && !loop.mbps, "127/8 must not claim wire speed");
+    config.targetIp = "127.invalid";
+    const auto invalid = observeLink(config);
+    require(!invalid.loopback && !invalid.physical && !invalid.mbps, "invalid IPv4 observation");
+    ifaddrs *addresses = nullptr;
+    require(getifaddrs(&addresses) == 0, "could not enumerate local interfaces");
+    std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> list(addresses, freeifaddrs);
+    for (auto *a = addresses; a; a = a->ifa_next) {
+        if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET)
+            continue;
+        const auto ip = reinterpret_cast<const sockaddr_in *>(a->ifa_addr)->sin_addr;
+        if ((ntohl(ip.s_addr) >> 24) == 127)
+            continue;
+        char text[INET_ADDRSTRLEN]{};
+        require(inet_ntop(AF_INET, &ip, text, sizeof(text)), "IPv4 address conversion");
+        config.targetIp = text;
+        const auto local = observeLink(config);
+        require(local.loopback && !local.physical && !local.mbps, "host-local route is not Ethernet");
+        break;
+    }
+}
+#endif
 
 void testLateStatusAndFaults() {
     Config c;
@@ -350,6 +387,7 @@ void testInitialDeadlineEvidence() {
             "retries must not add first-attempt samples");
 }
 
+// 构造 NDI 自身也需分片的场景，验证它与较早到期的 EP 同时就绪时的选包顺序。
 void testMultipartNdiBehindEarlierEpDeadline() {
     Config c;
     c.handoffTrace = true;
@@ -400,7 +438,7 @@ void testMultipartNdiBehindEarlierEpDeadline() {
             "multi-millisecond arbitration delay is visible even within both deadline limits");
 }
 
-// EP deadline 19000 and NDI deadline 19051 reproduce the observed 51 us difference.
+// 将 EP 截止设为 19000 微秒、NDI 设为 19051 微秒，复现观测到的 51 微秒差距。
 struct EpNdiBoundary {
     Engine engine;
     std::uint8_t module = 0;
@@ -477,8 +515,8 @@ void testSingleNdiProtection() {
     for (auto planned : {3997u, 3300u}) {
         EpNdiBoundary slow;
         slow.prefix(197, 1013, 7502);
-        // The first anchor matches the measured run; the earlier anchor
-        // isolates the effect of observed service speed from the plan guard.
+        // 第一个计划锚点对应实测值。第二个取更早时刻，用于单独观察服务速率的影响，
+        // 排除计划边界保护的干扰。
         slow.ndi(7, planned);
         slow.sendAt(7934);
         require(slow.module == EpModule && slow.index == 197,
@@ -542,7 +580,7 @@ void testFirstDispatchBehindPreviousEp() {
     constexpr std::uint64_t newSample = 21000;
     constexpr std::size_t frameBytes = 1u << 20;
     engine.submit(make(EpModule, 217, frameBytes, oldSample));
-    // Late service of #217 leaves a backlog when the next 50 Hz sample arrives.
+    // 第 217 帧被延迟服务，使下一次 50 Hz 采样到来时上一帧仍有待发分片。
     std::uint64_t now = 18000;
     std::uint64_t newFirstUs = 0;
     unsigned sent = 0;
@@ -602,8 +640,8 @@ void testFirstDispatchBehindPreviousEp() {
                 event.firstAttemptUs == newFirstUs &&
                 event.readyToFirstUs() == newFirstUs - newSample,
             "first-attempt timestamp agrees with the real first-fragment callback");
-    // At 1 Gb/s these 529 full fragments and one short tail cost 6512 us on
-    // the wire. The scheduler permits up to one full datagram of catch-up credit.
+    // 在 1 Gbit/s 下，529 个满片加一个短尾片的理论线上耗时为 6512 微秒。
+    // 调度器最多允许追赶一个完整报文的时间。
     require(event.readyToFirstUs() >= 6499 && event.readyToFirstUs() <= 6512,
             "remaining EP serialization time");
 }
@@ -678,25 +716,26 @@ void testFragmentSpanPartition() {
         if (data[6] == StatusType)
             return true;
         auto p = decodeData(data, size);
-        return p.moduleId != EpModule || p.fragmentIndex != 2; // An actual failed call.
+        // 传输后端确实被调用并返回失败，和注入丢弃分别计数。
+        return p.moduleId != EpModule || p.fragmentIndex != 2;
     };
     auto dispatch = [&](std::uint64_t when) {
         tick = when;
         require(engine.step(when, send, clock), "trace fixture dispatch");
     };
-    dispatch(1000); // EP fragment 0
-    dispatch(1100); // Injected duplicate of EP fragment 0
+    dispatch(1000); // 首发 EP 第 0 片。
+    dispatch(1100); // 注入 EP 第 0 片的重复包。
     engine.submitStatus({1}, 1200);
-    dispatch(1200); // Status
-    dispatch(1300); // Dropped EP fragment 1
+    dispatch(1200); // 状态包插入数据流。
+    dispatch(1300); // 注入丢弃 EP 第 1 片。
     engine.submit(make(NdiModule, 9, 1, 1100));
-    dispatch(1500); // NDI has an earlier deadline than EP
+    dispatch(1500); // NDI 的截止时刻早于 EP。
     const auto pending = engine.snapshot();
     require(pending.worstNdiWait && pending.worstNdiWait->frameId == 9 && !pending.worstNdiWaitEp &&
                 !pending.worstFragmentSpan[1],
             "never publish a mutable partial EP span");
-    dispatch(1700); // EP fragment 2 actually calls the transport and fails
-    dispatch(1900); // Dropped EP fragment 3
+    dispatch(1700); // EP 第 2 片实际调用传输层并失败。
+    dispatch(1900); // EP 第 3 片由注入规则丢弃。
     const auto final = engine.snapshot();
     require(final.worstFragmentSpan[1] != nullptr, "retain a finalized EP span");
     const auto &ep = *final.worstFragmentSpan[1];
@@ -867,8 +906,8 @@ void testWorstGapPairs() {
                 "gap fixture dispatch");
     };
     step(1000);
-    step(1100); // duplicate of index 0
-    step(1200); // injected drop of index 1
+    step(1100); // 注入第 0 片的重复包。
+    step(1200); // 注入丢弃第 1 片。
     const auto early = engine.snapshot();
     const auto &duplicate = early.worstPacketGaps[0];
     require(early.globalPacketGapDeviation.count == 1 &&
@@ -877,7 +916,7 @@ void testWorstGapPairs() {
                 duplicate.previous.index == 0 && duplicate.actualUs == 100 &&
                 duplicate.deviationUs == early.globalPacketGapDeviation.maxUs,
             "global includes duplicate, both scopes exclude injected drop");
-    step(1600, false); // a real, unsuccessful send attempt counts in both streams
+    step(1600, false); // 确实调用过的失败发送，在全局流与模块流中都应计数。
     const auto originals = engine.snapshot();
     const auto &ep = originals.worstPacketGaps[EpModule];
     require(originals.modules[1].packetGapDeviation.count == 1 && ep.previous.startUs == 1000 &&
@@ -887,7 +926,7 @@ void testWorstGapPairs() {
                 ep.deviationUs == originals.modules[1].packetGapDeviation.maxUs,
             "module maximum spans non-adjacent originals and records failed attempts");
     const auto nack = encodeNack({EpModule, 7, {1}});
-    engine.feedback(nack.bytes.data(), nack.size, 900); // deliberately older request anchor
+    engine.feedback(nack.bytes.data(), nack.size, 900); // 刻意使用较早的请求时刻作为锚点。
     step(5000);
     require(engine.submitStatus({1}, 900), "queue status with the same original anchor");
     step(15000);
@@ -1045,8 +1084,7 @@ void testPreviousEpFramesInViolationPairs() {
 
 void testWorstPacketEventOrder() {
     Engine engine(Config{});
-    // Repeated scores exercise both equal-score rejection and replacement of
-    // the first of several tied minimum slots. Compare every published prefix.
+    // 重复评分同时覆盖等分拒绝和并列最小值的替换规则。每次发布后都与截至此处的参考结果核对。
     std::vector<std::pair<std::uint64_t, std::uint64_t>> expected;
     for (unsigned i = 0; i < 128; ++i) {
         const std::uint64_t now = (i + 1) * 1000;
@@ -1091,7 +1129,7 @@ void testWorstPacketEventOrder() {
                 unexpectedClock),
             "idle step stays idle");
 }
-} // namespace
+} // 匿名命名空间结束
 
 int main() {
     try {
@@ -1101,6 +1139,9 @@ int main() {
         testBudget();
         testCacheStopAndLate();
         testPreflight();
+#ifdef __linux__
+        testLinuxLink();
+#endif
         testLateStatusAndFaults();
         testRetryDuringDelayedAcquisition();
         testInitialDeadlineEvidence();

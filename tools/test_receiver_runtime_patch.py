@@ -1,4 +1,4 @@
-"""Mocked OS-error tests are distinct from the Windows Winsock smoke test."""
+"""注入可重现的系统错误以验证接收器状态机，并用独立的 Windows 套接字冒烟用例检查真实 API 路径。"""
 import contextlib
 import ctypes
 import io
@@ -71,7 +71,7 @@ class RuntimeTests(unittest.TestCase):
         with patch('udp_feedback_stub.configure_udp_connreset', return_value=option), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = runtime.run()
-        self.assertEqual(stdout.getvalue(), '')  # Quiet never disables report/statistics.
+        self.assertEqual(stdout.getvalue(), '')  # 静默模式仅影响输出噪声，报告和统计仍须产生。
         report = json.loads((self.path/'report.json').read_text()) if (self.path/'report.json').exists() else None
         return runtime, code, report, stderr.getvalue()
 
@@ -241,8 +241,8 @@ class RuntimeTests(unittest.TestCase):
     def test_real_windows_reader_cannot_abort_optional_checkpoint(self):
         status_path = self.path/'status.json'
         atomic_json(status_path, {'previous': True})
-        # Ordinary Python open holds a handle without FILE_SHARE_DELETE on this
-        # Windows runtime. Reproduce the observer/read versus atomic replace race.
+        # 当前 Windows 运行时的普通 Python open 没有启用 FILE_SHARE_DELETE。保持读者句柄打开，
+        # 用来重现观察者读取与原子替换竞争。
         with status_path.open('r', encoding='utf-8') as reader:
             _, code, report, stderr = self.runtime(FakeSocket(self.packets), extra=[
                 '--status-file', str(status_path), '--checkpoint-every', '.01'])

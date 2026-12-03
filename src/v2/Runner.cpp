@@ -4,6 +4,8 @@
 #include "v2/ProducerWait.h"
 #include "sources/AuroraCodec.h"
 #include "sources/AuroraSource.h"
+#include "sources/EpTestPattern.h"
+#include "sources/EpReplayChunk.h"
 #include "core/SamplingClock.h"
 #include "protocol/PacketCodec.h"
 #include <algorithm>
@@ -13,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <thread>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -226,6 +229,79 @@ Bytes readFile(const std::string &path, std::size_t max) {
         throw std::runtime_error("Cannot read complete replay payload");
     return b;
 }
+
+// Read one due group at a time. The file cursor advances independently of host scheduling slots.
+class TimedEpReplay {
+  public:
+    TimedEpReplay(const Config &c, std::uint64_t startUs)
+        : input_(std::filesystem::u8path(c.epReplayFile), std::ios::binary | std::ios::ate),
+          rate_(c.epReplaySampleRateHz), frameRate_(std::min(rate_, c.epHz)),
+          timeRemainder_(rate_ - 1), dueUs_(startUs) {
+        if (!input_)
+            throw std::runtime_error("Cannot open timed EP replay file: " + c.epReplayFile);
+        const auto length = input_.tellg();
+        if (length <= 0)
+            throw std::runtime_error("Timed EP replay file is empty or unreadable");
+        maxPayloadBytes = epReplayPayloadBytes(c, static_cast<std::uint64_t>(length));
+        total_ = static_cast<std::uint64_t>(length) / 4;
+        limit_ = total_;
+        if (c.durationUs) {
+            const auto availableUs = c.durationUs > c.epPhaseUs ? c.durationUs - c.epPhaseUs : 0;
+            // Limit by sampled time, not by host wake latency. A chunk due exactly at the end
+            // is part of the requested recording, including a short final fraction of a frame.
+            const auto seconds = availableUs / 1000000;
+            if (seconds <= total_ / rate_)
+                limit_ = std::min(total_, seconds * rate_ + (availableUs % 1000000) * rate_ / 1000000);
+        }
+        input_.seekg(0);
+        static std::atomic<std::uint64_t> ids{[] {
+            std::random_device rng;
+            return (std::uint64_t(rng()) << 32) ^ rng() ^ rt::monotonicUs();
+        }()};
+        do {
+            stream_ = ++ids;
+        } while (!stream_);
+        if (!finished())
+            planGroup();
+    }
+
+    bool finished() const { return first_ == limit_; }
+    std::uint64_t dueUs() const { return dueUs_; }
+    void retryWhenSpaceAvailable(std::uint64_t now) { dueUs_ = now + nominalUs(); }
+
+    Bytes readDue(std::uint64_t now) {
+        auto bytes = ep::makeReplayChunk(stream_, rate_, total_, first_, count_);
+        if (!input_.read(reinterpret_cast<char *>(bytes.data() + ep::ReplayHeaderBytes),
+                         static_cast<std::streamsize>(count_ * 4)))
+            throw std::runtime_error("Incomplete float32 EP replay data");
+        first_ += count_;
+        if (!finished()) {
+            // Normal wake jitter keeps the original clock. After a stall resume from the last
+            // unread sample, without an immediate burst of overdue packets.
+            if (now > dueUs_ + nominalUs() / 2)
+                dueUs_ = now;
+            planGroup();
+        }
+        return bytes;
+    }
+    std::size_t maxPayloadBytes = 0;
+
+  private:
+    std::uint64_t nominalUs() const { return 1000000ULL / frameRate_; }
+    void planGroup() {
+        const auto quota = rate_ + sampleRemainder_;
+        count_ = static_cast<std::size_t>(std::min<std::uint64_t>(limit_ - first_, quota / frameRate_));
+        sampleRemainder_ = quota % frameRate_;
+        const auto time = count_ * 1000000ULL + timeRemainder_;
+        dueUs_ += time / rate_;
+        timeRemainder_ = time % rate_;
+    }
+    std::ifstream input_;
+    const unsigned rate_, frameRate_;
+    unsigned sampleRemainder_ = 0;
+    std::uint64_t timeRemainder_, dueUs_, stream_ = 0, total_ = 0, limit_ = 0, first_ = 0;
+    std::size_t count_ = 0;
+};
 } // 匿名命名空间结束
 
 struct Session::Impl {
@@ -292,7 +368,11 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
         const auto file = id == 1 ? c.ndiReplayFile : c.epReplayFile;
         Bytes replay;
         Bytes ep;
-        if (!file.empty()) {
+        std::optional<TimedEpReplay> timed;
+        if (id == EpModule && !file.empty() && c.epReplaySampleRateHz) {
+            stats.kind = "timed_replay";
+            timed.emplace(c, origin + c.epPhaseUs);
+        } else if (!file.empty()) {
             stats.kind = "replay";
             replay = readFile(file, id == 1 ? 16384 : rt::MaxFrameBytes);
             if (id == 1)
@@ -312,22 +392,22 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
             stats.actualDeviceHz = stats.kind == "device" ? ndi->actualHz() : 0;
             stats.counterHz = ndi->counterHz();
         }
-        if (id == 2 && replay.empty()) {
+        if (id == 2 && file.empty()) {
             ep.resize(c.epBytes);
             for (std::size_t j = 0; j < ep.size(); ++j)
-                ep[j] = static_cast<std::uint8_t>(j * 17 + 3);
+                ep[j] = simulatedEpByte(j);
         }
-        const std::size_t payload =
-            file.empty() ? (id == 1 ? 11 + 42 * c.ndiTools : ep.size()) : replay.size();
+        const std::size_t payload = timed ? timed->maxPayloadBytes :
+            (file.empty() ? (id == 1 ? 11 + 42 * c.ndiTools : ep.size()) : replay.size());
         stats.payloadBytes = payload;
         const auto check = preflight(c, id == 1 ? payload : ndiBytes, id == 2 ? payload : epBytes,
                                      observedRate.load());
         if (!check.feasible && !c.allowOversubscribed)
             throw std::runtime_error(check.reason);
         std::optional<StaticEpPayload> epTemplate;
-        if (id == EpModule)
+        if (id == EpModule && !timed)
             epTemplate.emplace(replay.empty() ? std::move(ep) : std::move(replay));
-        const auto hz = id == 1 ? c.ndiHz : c.epHz;
+        const auto hz = id == 1 ? c.ndiHz : (timed ? std::min(c.epHz, c.epReplaySampleRateHz) : c.epHz);
         const auto phase = id == 1 ? c.ndiPhaseUs : c.epPhaseUs;
         ProducerWait sampleWait(producerStop, stats.wait, hz, ProducerWait::Timer::Automatic,
                                 c.sampleLeadCapUs);
@@ -340,14 +420,15 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
         auto advance = [&](std::uint64_t now, PreparedPtr p = {}) {
             auto next = slot + 1;
             const auto latest = (now - origin - phase) * hz / 1000000ULL + 1;
-            if (latest > next) {
+            if (!timed && latest > next) {
                 stats.skipped += latest - next;
                 next = latest;
             }
             slot = next;
+            const auto nextDue = timed ? (timed->finished() ? 0 : timed->dueUs()) :
+                                        origin + phase + (slot * 1000000ULL) / hz;
             if (ringPath) {
-                mail.nextSample.store(origin + phase + (slot * 1000000ULL) / hz,
-                                      std::memory_order_release);
+                mail.nextSample.store(nextDue, std::memory_order_release);
                 if (p) {
                     const auto depth = mail.push(std::move(p), c.fragmentTrace && id == 1);
                     if (!depth)
@@ -371,7 +452,7 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                     }
                     stats.queueHighWater =
                         std::max<std::uint64_t>(stats.queueHighWater, mail.queue.size());
-                    mail.nextSample = origin + phase + (slot * 1000000ULL) / hz;
+                    mail.nextSample = nextDue;
                 }
                 wake.notify(ticket ? &ticket->notifyIssueUs : nullptr);
             }
@@ -382,21 +463,38 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
             }
         };
         while (!stopRequested.load(std::memory_order_acquire)) {
-            const auto planned = origin + phase + (slot * 1000000ULL) / hz;
+            if (timed && timed->finished())
+                break;
+            const auto planned = timed ? timed->dueUs() : origin + phase + (slot * 1000000ULL) / hz;
             mail.nextSample = planned;
-            if (c.durationUs && planned >= origin + c.durationUs)
+            if (!timed && c.durationUs && planned >= origin + c.durationUs)
                 break;
             if (c.frameLimit && stats.sampled >= c.frameLimit)
                 break;
             std::uint64_t now = 0;
             if (!sampleWait.until(planned, now))
                 break;
-            if (c.durationUs && now >= origin + c.durationUs) {
+            if (!timed && c.durationUs && now >= origin + c.durationUs) {
                 const auto total =
                     (c.durationUs > phase ? ((c.durationUs - phase) * hz + 999999) / 1000000 : 0);
                 if (total > slot)
                     stats.skipped += total - slot;
                 break;
+            }
+            if (timed) {
+                // Only this producer adds to its mailbox. Once space is available it remains
+                // available for this chunk, so a full mailbox never consumes recording samples.
+                bool full;
+                if (ringPath)
+                    full = mail.write.load() - mail.read.load() == mail.ring.size();
+                else {
+                    std::lock_guard<std::mutex> lock(mail.mutex);
+                    full = mail.queue.size() == 4;
+                }
+                if (full) {
+                    timed->retryWhenSpaceAvailable(now);
+                    continue;
+                }
             }
             // 这里的 sampled 取自等待器的实际返回时刻，接下来才调用 ndi->read。
             // 它衡量主机生产线程何时开始本轮采样。
@@ -416,6 +514,8 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
             Frame frame;
             frame.moduleId = static_cast<std::uint8_t>(id);
             frame.timestampUs = sampled;
+            if (timed)
+                frame.bytes = timed->readDue(sampled);
             std::uint64_t observedCounter = 0;
             if (id == 1) {
                 auto observation = ndi->read(rt::monotonicUs, stopRequested);
@@ -571,7 +671,7 @@ void Session::Impl::execute(Config c) {
             return error ? std::size_t(0) : static_cast<std::size_t>(size);
         };
         std::size_t knownNdiBytes = fileBytes(c.ndiReplayFile);
-        std::size_t knownEpBytes = fileBytes(c.epReplayFile);
+        std::size_t knownEpBytes = epReplayPayloadBytes(c, fileBytes(c.epReplayFile));
         local.capacity = preflight(c, knownNdiBytes, knownEpBytes, local.link.mbps);
         if (!local.capacity.feasible && !c.allowOversubscribed)
             throw std::runtime_error(local.capacity.reason);
@@ -629,7 +729,8 @@ void Session::Impl::execute(Config c) {
         std::uint64_t nextStatus = c.statusIntervalUs ? local.startedUs : UINT64_MAX;
         std::uint64_t drainStart = 0;
         constexpr std::uint64_t drainLimitUs = 2000000;
-        auto stopAt = c.durationUs ? local.startedUs + c.durationUs + drainLimitUs : UINT64_MAX;
+        const bool timedEp = c.epEnabled && !c.epReplayFile.empty() && c.epReplaySampleRateHz;
+        auto stopAt = c.durationUs && !timedEp ? local.startedUs + c.durationUs + drainLimitUs : UINT64_MAX;
         bool finishing = false;
         constexpr unsigned maxDispatchesPerPoll = 8;
         std::uint64_t lastServiceUs = 0;
@@ -700,7 +801,8 @@ void Session::Impl::execute(Config c) {
                             ++local.ndiGuardHits;
                     }
                     auto &known = i == 0 ? knownNdiBytes : knownEpBytes;
-                    if (known != p->payload->byteSize) {
+                    if (known != p->payload->byteSize &&
+                        !(i == 1 && timedEp && p->payload->byteSize < known)) {
                         known = p->payload->byteSize;
                         sizeChanged = true;
                     }
@@ -813,8 +915,11 @@ void Session::Impl::execute(Config c) {
                 const bool done = sources[0].done && sources[1].done &&
                                   (finishing || c.ndiEnabled || c.epEnabled ||
                                    (c.durationUs && now >= local.startedUs + c.durationUs));
-                if (done)
+                if (done) {
                     nextStatus = UINT64_MAX;
+                    if (timedEp && stopAt == UINT64_MAX)
+                        stopAt = now + drainLimitUs;
+                }
                 if (done && engine.nextDueUs() == UINT64_MAX && !udp->inFlight() &&
                     !hasStatus.load(std::memory_order_acquire)) {
                     bool empty = true;

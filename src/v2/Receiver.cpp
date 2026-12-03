@@ -1,5 +1,6 @@
 #include "v2/Receiver.h"
 #include "protocol/Checksum.h"
+#include "sources/EpReplayChunk.h"
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -74,6 +75,15 @@ void Receiver::complete(std::size_t module, Assembly &a, std::uint64_t now) {
     if (last.frame && (!rt::newerId(a.frame.frameId, last.frame->frameId) ||
                        a.frame.timestampUs < last.frame->timestampUs)) {
         ++stats.late;
+        // A recovered EP chunk may fill a gap without moving the latest-frame view backwards.
+        if (module == EpModule - 1 && lateEpConsumer_) {
+            ep::ReplayChunk chunk, latest;
+            if (ep::decodeReplayChunk(a.frame.bytes, chunk) == ep::ChunkKind::Timed &&
+                ep::decodeReplayChunk(last.frame->bytes, latest) == ep::ChunkKind::Timed &&
+                chunk.streamId == latest.streamId && chunk.totalSamples == latest.totalSamples &&
+                chunk.sampleRateHz == latest.sampleRateHz)
+                lateEpConsumer_(std::make_shared<const Frame>(std::move(a.frame)), completed);
+        }
         return;
     }
     last.frame = std::make_shared<const Frame>(std::move(a.frame));

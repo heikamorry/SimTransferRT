@@ -4,6 +4,7 @@
 #include "core/SamplingClock.h"
 #include "protocol/V2PacketCodec.h"
 #include "sources/AuroraCodec.h"
+#include "sources/EpReplayChunk.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -312,6 +313,104 @@ void frameHandoffReport() {
                 untraced.reportJson.find("\"worst_first_dispatch\"") == std::string::npos &&
                 !session.epHandoffExceeded(0),
             "disabled restart clears the traced maximum");
+}
+
+void timedEpReplay() {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("simrt-ep-replay-" + std::to_string(rt::monotonicUs()) + ".bin");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{path};
+    rt::Bytes original(392 * 4);
+    for (unsigned i = 0; i < 392; ++i)
+        rt::writeLe32(original.data() + i * 4, 0x3b000003u + i);
+    {
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(original.data()), original.size());
+        require(bool(f), "cannot create replay fixture");
+    }
+    rt::v2::Config c;
+    c.ndiEnabled = false;
+    c.epReplayFile = path.u8string();
+    c.epReplaySampleRateHz = 2000;
+    c.durationUs = 196000; // EOF falls exactly on this boundary.
+    require(rt::v2::epReplayPayloadBytes(c, original.size()) == rt::ep::ReplayHeaderBytes + 160 &&
+                rt::v2::epReplayPayloadBytes(c, 4) == rt::ep::ReplayHeaderBytes + 4,
+            "preflight measures the largest real chunk, including its header");
+    auto capture = std::make_shared<Capture>();
+    const auto playback = rt::v2::run(c, factory(capture));
+    require(playback.success && capture->packets.size() == 10, "392 samples need ten paced packets");
+    rt::Bytes received;
+    std::uint64_t stream = 0;
+    for (const auto &packet : capture->packets) {
+        rt::ep::ReplayChunk chunk;
+        require(rt::ep::decodeReplayChunk(packet.payload, chunk) == rt::ep::ChunkKind::Timed,
+                "invalid replay header in timed stream");
+        if (!stream)
+            stream = chunk.streamId;
+        require(stream && chunk.streamId == stream && chunk.sampleRateHz == 2000 &&
+                    chunk.totalSamples == 392 && chunk.firstSample == received.size() / 4 &&
+                    chunk.sampleCount == (chunk.firstSample == 360 ? 32 : 40) &&
+                    chunk.isLast() == (chunk.firstSample == 360), "wrong sample sequence or EOF");
+        received.insert(received.end(), chunk.payload, chunk.payload + chunk.sampleCount * 4);
+    }
+    require(received == original && capture->packets.back().timestampUs -
+                    capture->packets.front().timestampUs >= 150000,
+            "replay bytes changed or emitted well before the sample clock");
+    c.epReplaySampleRateHz = 25;
+    c.durationUs = 80000;
+    capture = std::make_shared<Capture>();
+    require(rt::v2::run(c, factory(capture)).success && capture->packets.size() == 2,
+            "source rate below packet rate must not send empty or future chunks");
+    rt::ep::ReplayChunk last;
+    require(rt::ep::decodeReplayChunk(capture->packets.back().payload, last) == rt::ep::ChunkKind::Timed &&
+                last.sampleCount == 1 && last.firstSample == 1 && !last.isLast() && last.streamId != stream,
+            "shortened playback needs a distinct stream and the actual sample range");
+    c.epReplaySampleRateHz = 2000;
+    c.durationUs = 12500;
+    capture = std::make_shared<Capture>();
+    require(rt::v2::run(c, factory(capture)).success && capture->packets.size() == 1 &&
+                rt::ep::decodeReplayChunk(capture->packets[0].payload, last) == rt::ep::ChunkKind::Timed &&
+                last.sampleCount == 25 && !last.isLast(),
+            "duration inside a packet sends only the due prefix");
+    c.durationUs = 0;
+    c.epReplaySampleRateHz = 0;
+    c.frameLimit = 1;
+    capture = std::make_shared<Capture>();
+    require(rt::v2::run(c, factory(capture)).success && capture->packets.size() == 2,
+            "legacy raw replay must send all bytes as one transport frame");
+    received = capture->packets.front().payload;
+    const auto &tail = capture->packets.back().payload;
+    received.insert(received.end(), tail.begin(), tail.end());
+    require(received == original &&
+                rt::ep::decodeReplayChunk(received, last) == rt::ep::ChunkKind::Raw,
+            "legacy raw replay changed the payload");
+    auto badHeader = rt::ep::makeReplayChunk(1, 2000, 1, 0, 1);
+    badHeader[8]++;
+    require(rt::ep::decodeReplayChunk(badHeader, last) == rt::ep::ChunkKind::Invalid,
+            "wrong tagged version must not be interpreted as raw float samples");
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char *>(original.data()), 4);
+    }
+    c.frameLimit = 0;
+    c.epReplaySampleRateHz = 2000;
+    capture = std::make_shared<Capture>();
+    require(rt::v2::run(c, factory(capture)).success && capture->packets.size() == 1 &&
+                rt::ep::decodeReplayChunk(capture->packets[0].payload, last) == rt::ep::ChunkKind::Timed &&
+                last.isLast() && last.totalSamples == 1,
+            "one sample must terminate an otherwise unbounded EP-only run");
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.put('x');
+    }
+    capture = std::make_shared<Capture>();
+    require(!rt::v2::run(c, factory(capture)).success && capture->packets.empty(),
+            "incomplete f32 record should never reach the wire");
 }
 
 void fragmentTriggerReport() {
@@ -685,6 +784,7 @@ int main() {
         producerWaitCancellation();
         producerSessionRestart();
         frameHandoffReport();
+        timedEpReplay();
         fragmentTriggerReport();
         preserveIdsOnOpenFailure();
         failedReports();

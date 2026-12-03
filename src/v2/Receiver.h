@@ -111,10 +111,18 @@ class Receiver {
     const rt::aurora::Reply &latestNdi() const {
         return report_.ndi;
     }
+    std::shared_ptr<const Frame> latestEpFrame() const {
+        return report_.latest[1].frame;
+    }
     ReceiverSnapshot snapshot(std::uint64_t nowUs) const;
 
     void setFrameConsumer(FrameConsumer f) {
         frameConsumer_ = std::move(f);
+    }
+
+    using LateEpConsumer = std::function<void(std::shared_ptr<const Frame>, std::uint64_t)>;
+    void setLateEpConsumer(LateEpConsumer consumer) {
+        lateEpConsumer_ = std::move(consumer);
     }
 
     void setStatusConsumer(StatusConsumer f) {
@@ -161,6 +169,7 @@ class Receiver {
     std::array<Module, 2> state_;
     ReceiverSnapshot report_;
     FrameConsumer frameConsumer_;
+    LateEpConsumer lateEpConsumer_;
     StatusConsumer statusConsumer_;
     std::optional<std::uint8_t> ingest(const std::uint8_t *, std::size_t, std::uint64_t);
     std::vector<rt::Datagram> pollRequests(std::uint64_t,

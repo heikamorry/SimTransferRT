@@ -5,6 +5,8 @@
 #include "asio_test_socket.h"
 #include "core/SamplingClock.h"
 #include "ui/MedicalBackdrop.h"
+#include "ui/WaveView.h"
+#include "sources/EpReplayChunk.h"
 #include "support/V2CliOptions.h"
 #include <QApplication>
 #include <QComboBox>
@@ -23,7 +25,10 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QMouseEvent>
+#include <QWheelEvent>
 #include <functional>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 
@@ -221,6 +226,76 @@ void presentation() {
             require(r["status"].toString() == "not_tested",
                     "unpaired GUI reports falsely accepted");
     }
+}
+
+void waveformFloatReplay() {
+    rt::ui::WaveView wave;
+    // Binary32 fixtures in wire order, including a missing sample and a late negative spike.
+    rt::Bytes data(392 * 4, 0);
+    data[3] = 0x3e; // +0.125 mV
+    data[256 * 4 + 2] = 0xc0;
+    data[256 * 4 + 3] = 0x7f; // quiet NaN
+    data.back() = 0xbe; // -0.125 mV
+    wave.showPayload(std::make_shared<const rt::Bytes>(data));
+    require(wave.sampleCount() == 392 && wave.millivoltsAt(0) == 0.125f &&
+                std::isnan(wave.millivoltsAt(256)) && wave.millivoltsAt(391) == -0.125f,
+            "float32 preview lost byte order, a time slot, or samples beyond index 255");
+    wave.setSampleRateHz(1000);
+    require(wave.sampleRateHz() == 1000 && wave.sampleCount() == 392,
+            "time scale change altered the frame");
+    data.push_back(0);
+    wave.showPayload(std::make_shared<const rt::Bytes>(data));
+    require(!wave.sampleCount() && !wave.payloadStatus().isEmpty(),
+            "misaligned EP input silently truncated or retained the previous waveform");
+}
+
+void timedWaveNavigation() {
+    rt::ui::WaveView wave;
+    wave.resize(900, 240);
+    auto deliver = [&](unsigned first, unsigned count) {
+        auto bytes = rt::ep::makeReplayChunk(1, 2000, 120000, first, count);
+        wave.showPayload(std::make_shared<const rt::Bytes>(std::move(bytes)));
+    };
+    deliver(0, 4000);
+    require(wave.totalSamples() == 120000 && wave.sampleCount() == 4000,
+            "the complete recording appeared before its samples arrived");
+    const QPointF start = wave.plotRect().center(), end = start + QPointF(70, 24);
+    auto mouse = [&](QEvent::Type type, QPointF at, Qt::MouseButton button, Qt::MouseButtons down) {
+        QMouseEvent event(type, at, wave.mapToGlobal(at), button, down, Qt::NoModifier);
+        QApplication::sendEvent(&wave, &event);
+    };
+    auto matches = [](QPointF a, QPointF b) {
+        return std::abs(a.x() - b.x()) < 1e-6 && std::abs(a.y() - b.y()) < 1e-8;
+    };
+    auto wheel = [&](int delta) {
+        QWheelEvent event(start, wave.mapToGlobal(start), {}, QPoint(0, delta), Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(&wave, &event);
+    };
+    const auto anchor = wave.signalAt(start);
+    mouse(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    deliver(4080, 40);
+    require(matches(wave.signalAt(start), anchor), "new samples moved the initial drag anchor");
+    mouse(QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
+    mouse(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+    require(matches(wave.signalAt(end), anchor), "two-axis drag lost the grabbed signal point");
+    deliver(4000, 80);
+    require(wave.receivedSampleCount() == 4120 && wave.sampleCount() == 4120 &&
+                matches(wave.signalAt(end), anchor),
+            "reordered samples must repair history without moving a manually chosen viewport");
+    const auto time = wave.millisecondsPerDivision(), voltage = wave.voltagePerDivision();
+    const auto fixed = wave.signalAt(start);
+    wheel(120);
+    require(wave.millisecondsPerDivision() < time && wave.voltagePerDivision() < voltage &&
+                matches(wave.signalAt(start), fixed), "wheel up did not zoom both axes at cursor");
+    wheel(-120);
+    require(std::abs(wave.millisecondsPerDivision() - time) < 1e-6 &&
+                std::abs(wave.voltagePerDivision() - voltage) < 1e-8,
+            "wheel down did not restore the original scale");
+    mouse(QEvent::MouseButtonDblClick, start, Qt::LeftButton, Qt::LeftButton);
+    const auto earlier = wave.signalAt(start);
+    deliver(4120, 40);
+    require(wave.signalAt(start).x() > earlier.x(), "double click failed to resume live follow");
 }
 
 void widgetTimingEvidence() {
@@ -568,6 +643,8 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
     try {
         presentation();
+        waveformFloatReplay();
+        timedWaveNavigation();
         widgetTimingEvidence();
         widgetFrameTimingTrace();
         if (app.arguments().contains("--presentation-only")) {

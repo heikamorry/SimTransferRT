@@ -22,7 +22,7 @@ struct EncodedPayload {
     std::size_t byteSize;
     std::uint32_t crc;
     std::vector<Datagram> packets;
-};
+};//负责把采样得到的 Frame 切分并编码成一组可发送的 V2 DATA 报文。对于内容重复的静态 EP 数据，多次采样可以共享同一份分片模板，只在取包时为副本写入当次的帧号、时间戳和对应的 CRC。
 
 // 采样线程交给发送线程的不可变帧。timestampUs 随包传输，以下主机打点则用于分解采样、准备和等待时间。
 struct PreparedFrame {
@@ -37,7 +37,7 @@ struct PreparedFrame {
     std::shared_ptr<const EncodedPayload> payload;
     std::optional<DataStamp> stamp;
     Datagram packet(std::uint16_t index, bool retry) const;
-};
+};//预备帧结构体
 
 using PreparedPtr = std::shared_ptr<const PreparedFrame>;
 // planned 是原定采样时刻，sampled 是生产线程本轮实际采样打点，ready 是编码就绪时刻（微秒，
@@ -63,69 +63,71 @@ struct Ledger {
     std::uint64_t crcSum = 0;
     std::uint64_t stampSum = 0;
     void add(const PreparedFrame &);
-};
+};//累加校验
 
 struct ModuleStats {
-    std::uint64_t accepted = 0;
-    std::uint64_t initialComplete = 0;
-    std::uint64_t initialIncomplete = 0;
-    std::uint64_t deadlineMisses = 0;
-    std::uint64_t datagrams = 0;
-    std::uint64_t bytes = 0;
-    std::uint64_t retransmissions = 0;
-    std::uint64_t sendErrors = 0;
-    std::uint64_t unsentAtStop = 0;
-    std::uint64_t unsentEvicted = 0;
-    std::uint64_t retryCancelled = 0;
-    std::uint64_t nacks = 0;
-    std::uint64_t invalidNacks = 0;
-    std::uint64_t cacheMisses = 0;
-    std::uint64_t requestedFragments = 0;
-    std::uint64_t retryQueueDrops = 0;
-    std::uint64_t duplicatePending = 0;
-    std::uint64_t injectedDrops = 0;
-    std::uint64_t samplingViolations = 0;
-    std::uint64_t gapViolations = 0;
-    std::uint64_t originalPlanViolations = 0;
-    std::uint64_t cacheHighWater = 0;
-    std::uint64_t retryHighWater = 0;
-    Distribution initialDuration;
-    Distribution packetGaps;
-    Distribution packetGapDeviation;
-    Distribution originalPlanLateness;
-    Distribution retryWait;
-    Distribution readyToFirst;
-    Ledger submitted;
+    std::uint64_t accepted = 0;//发送引擎接纳并放进缓存的帧数。帧一入缓存就计数。
+    std::uint64_t initialComplete = 0;//所有分片都在首轮发送中取得本地成功结果的帧数。即使首发超期，也可以计入。
+    std::uint64_t initialIncomplete = 0;//首轮发送未能让所有分片成功的帧数，包括分片发送失败、注入丢弃，以及首发途中被淘汰或停止的帧。后续补发成功也保留原来的首发结论。
+    std::uint64_t deadlineMisses = 0;//首发流程走到结算时，从 sampleUs 到最后一次首发结果的耗时超过限值的帧数。NDI 限值 15 ms，EP 18 ms。首发完整和不完整的帧都可能超期。
+    std::uint64_t datagrams = 0;//本地发送成功的 DATA 报文总数，包含首发、补发和故障注入产生的重复包。
+    std::uint64_t bytes = 0;//上述报文的字节数之和，计入 V2 头、分片数据和包尾 CRC
+    std::uint64_t retransmissions = 0;//本地发送成功的 NACK 补发报文数
+    std::uint64_t sendErrors = 0;//传输层报告发送失败的 DATA 报文数
+    std::uint64_t unsentAtStop = 0;//停止发送时，还未提交给传输层的首发分片数
+    std::uint64_t unsentEvicted = 0;//帧被缓存淘汰时，还未提交给传输层的首发分片数
+    std::uint64_t retryCancelled = 0;//因帧被缓存淘汰或发送停止而撤销的补发任务数
+    std::uint64_t nacks = 0;//成功解码并归属本模块的 NACK 报文数。随后查不到帧或校验下标失败，也已计入
+    std::uint64_t invalidNacks = 0;//找到缓存帧后，请求中的分片下标超出该帧实际片数的 NACK 报文数。解码阶段失败的报文由全局 invalidFeedback 统计。
+    std::uint64_t cacheMisses = 0;//请求的帧号在缓存中找不到的 NACK 报文数。
+    std::uint64_t requestedFragments = 0;//命中缓存且通过下标校验的 NACK 所请求的分片总数。在队列去重和容量检查之前累加。
+    std::uint64_t retryQueueDrops = 0;//在命中缓存且通过下标校验又经过队列去重的NACK所请求的分片数
+    std::uint64_t duplicatePending = 0;//同一帧的同一分片已有待处理的补发任务，因此被合并的重复请求数。
+    std::uint64_t injectedDrops = 0;//故障注入逻辑主动丢弃的 DATA 报文数。这些报文在调用传输层之前被拦下。
+    std::uint64_t samplingViolations = 0;//当前实现只将该字段初始化为 0。采样周期偏差由采样线程另行统计，报告字段是 sampling_deviation。
+    std::uint64_t gapViolations = 0;//packetGapDeviation 达到或超过 1 ms 的次数
+    std::uint64_t originalPlanViolations = 0;//originalPlanLateness 达到或超过 1 ms 的次数
+    std::uint64_t cacheHighWater = 0;//本模块缓存曾同时存放的最大帧数，当前上限为 4 帧
+    std::uint64_t retryHighWater = 0;//全局补发队列中，属于本模块的待补发任务数曾达到的峰值
+    Distribution initialDuration;//首发完整帧从 sampleUs 到最后一片首发取得本地结果的耗时分布，包含采样读取、编码、等待调度和发送
+    Distribution packetGaps;//同一模块相邻两次首发报文的实际调度开始间隔。故障注入主动丢弃的包跳过这项统计
+    Distribution packetGapDeviation;//上述实际间隔与这对报文的原计划间隔之间的绝对差
+    Distribution originalPlanLateness;//每个首发分片的实际调度开始时刻比其原计划晚了多少。提前或准时记 0。
+    Distribution retryWait;//从引擎收到该次补发请求，到对应分片开始补发调度的等待时间分布
+    Distribution readyToFirst;//从帧的 readyUs 到第一片首发开始调度的等待时间分布。开启 handoffTrace 时采集。
+    Ledger submitted;//首发完整帧的核对账本，记录帧数、帧号之和、整帧CRC32之和、协议时间戳之和。
 };
 
 // 交接各阶段都使用主机单调时钟。生产者释放邮箱锁后才发通知并打点，因此发送者有可能先出队，
 // 通知时刻稍后才可读。
 struct FrameHandoff {
-    std::uint64_t enqueuedUs = 0;
-    std::uint64_t waitBeginUs = 0;
-    std::uint64_t waitReturnUs = 0;
-    std::uint64_t senderObservedUs = 0;
-    std::uint64_t dequeuedUs = 0;
-    std::uint64_t submittedUs = 0;
-    const char *waitKind = nullptr;
-    const char *waitResult = nullptr;
-    std::shared_ptr<const std::atomic<std::uint64_t>> notifyIssueUs;
+    std::uint64_t enqueuedUs = 0;//帧进入发送队列的时刻
+    std::uint64_t waitBeginUs = 0;//发送线程自身的一次等待的起点
+    std::uint64_t waitReturnUs = 0;//发送线程自身的一次等待的起点
+    std::uint64_t senderObservedUs = 0;//发送线程第一次检查交接队列时，发现这帧已经入队的时刻
+    std::uint64_t dequeuedUs = 0;//帧退出发送队列的时刻
+    std::uint64_t submittedUs = 0;//帧被加入发送引擎的时刻
+    const char *waitKind = nullptr;//发送线程等待的类型
+    const char *waitResult = nullptr;//发送线程等待结果
+    std::shared_ptr<const std::atomic<std::uint64_t>> notifyIssueUs;//生产线程即将发出唤醒通知的时刻
 };
 
+// 按报文累计发送调度次数
 struct DispatchCounts {
-    std::uint64_t ndi = 0;
-    std::uint64_t ep = 0;
-    std::uint64_t status = 0;
-    std::uint64_t retry = 0;
+    std::uint64_t ndi = 0;//NDI DATA 首发调度次数，含故障注入的重复包
+    std::uint64_t ep = 0;//EP DATA 首发调度次数，含故障注入的重复包
+    std::uint64_t status = 0;//STATUS 报文调度次数
+    std::uint64_t retry = 0;// NDI 和 EP 的补发分片调度次数
 };
 
+//按报文发送调度标识
 struct DispatchIdentity {
     std::uint8_t moduleId = 0; // 首次调度前为零，此后标识最近一次调度的模块。
-    std::uint32_t frameId = 0;
-    std::uint16_t index = 0;
-    std::uint64_t startUs = 0;
-    std::uint64_t endUs = 0;
-    bool retry = false;
+    std::uint32_t frameId = 0; // 报文调度发送的帧序号  
+    std::uint16_t index = 0;   // DATA 报文在所属帧内的分片下标
+    std::uint64_t startUs = 0; // 发送调度开始时间
+    std::uint64_t endUs = 0; // 发送调度结束时间
+    bool retry = false;     // 是否是补发的报文
 };
 
 struct PendingHead {

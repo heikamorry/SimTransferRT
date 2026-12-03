@@ -44,6 +44,7 @@ class V2Window final : public QMainWindow {
     void refreshReceiver(ui::WidgetFrameDrain drain = ui::WidgetFrameDrain::Explicit,
                          std::uint64_t drainWakeSequence = 0);
     std::uint64_t applyReceiverView(const QJsonObject &, unsigned observedModule = 0);
+    void syncWaveControls();
     QJsonObject receiverReportForExport() const;
     void updateBudget();
     void exportReport();

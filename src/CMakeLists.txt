@@ -58,6 +58,8 @@ set_target_properties(SimRtProbe PROPERTIES AUTOMOC OFF AUTORCC OFF)
 install(TARGETS SimRtProbe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 if(SIM_WITH_QT)
+    add_library(sim_ep_waveview STATIC ui/WaveView.cpp)
+    target_link_libraries(sim_ep_waveview PUBLIC sim_rt_core Qt6::Widgets)
     qt_add_executable(SimTransfer
         main.cpp ui/V2Window.cpp ui/V2Window.h ../resources/resources.qrc
     )
@@ -66,7 +68,7 @@ if(SIM_WITH_QT)
         target_sources(SimTransfer PRIVATE ../resources/app.rc "${product_version_rc}")
         target_include_directories(SimTransfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../resources)
     endif()
-    target_link_libraries(SimTransfer PRIVATE sim_rt_v2 sim_rt_asio Qt6::Widgets)
+    target_link_libraries(SimTransfer PRIVATE sim_rt_v2 sim_rt_asio sim_ep_waveview)
     if(SIM_MODEL_PREVIEW)
         add_subdirectory(model)
         target_link_libraries(SimTransfer PRIVATE sim_model_ui)

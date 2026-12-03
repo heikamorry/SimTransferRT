@@ -4,6 +4,7 @@
 #include "ui/BxPreviewQueue.h"
 #endif
 #include "ui/MedicalBackdrop.h"
+#include "ui/WaveView.h"
 #include "v2/Runner.h"
 #include "v2/Receiver.h"
 #include "v2/ReceiveLoop.h"
@@ -24,20 +25,16 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
-#include <QPainter>
-#include <QPaintEngine>
-#include <QPaintEvent>
-#include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QSplitter>
@@ -50,7 +47,6 @@
 #include "network/AsioUdpTransport.h"
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -209,21 +205,6 @@ QJsonObject ndiDisplay(const aurora::Reply &reply) {
     return {{"tools", rows}};
 }
 
-// 从 EP 负载中等步长抽取最多 256 个字节供预览。显示值直接来自原字节，未进行电生理信号标定。
-QJsonObject epDisplay(const v2::Frame &frame) {
-    QJsonObject ep{{"format", QStringLiteral("字节值预览；不是已解码的真实电生理波形")}};
-    {
-        const auto &bytes = frame.bytes;
-        QJsonArray samples;
-        const auto stride = std::max<std::size_t>(1, bytes.size() / 256);
-        for (std::size_t i = 0; i < bytes.size() && samples.size() < 256; i += stride)
-            samples.append(bytes[i]);
-        ep["bytes"] = static_cast<qint64>(bytes.size());
-        ep["samples"] = samples;
-    }
-    return ep;
-}
-
 QJsonObject displayReport(const ReceiverUpdate &update, QJsonObject view) {
     const auto &snapshot = update.snapshot;
     for (unsigned i = 0; i < 2; ++i) {
@@ -275,118 +256,6 @@ QJsonObject displayReport(const ReceiverUpdate &update, QJsonObject view) {
             {"final", update.final}};
 }
 
-class WaveView final : public QWidget {
-  public:
-    explicit WaveView(QWidget *parent = nullptr) : QWidget(parent) {
-        setAttribute(Qt::WA_OpaquePaintEvent);
-        setMinimumHeight(140);
-        setObjectName("v2Waveform");
-    }
-
-    void showSamples(QJsonArray samples) {
-        if (samples_ == samples) {
-            repeatedSamples_ = true;
-            return;
-        }
-        samples_ = std::move(samples);
-        firstPaint_ = true;
-        repeatedSamples_ = false;
-        cachedWave_ = QImage();
-        update();
-    }
-
-  protected:
-    void paintEvent(QPaintEvent *event) override {
-        QPainter p(this);
-        if (firstPaint_ || samples_.isEmpty() || !repeatedSamples_ || !p.paintEngine() ||
-            p.paintEngine()->type() != QPaintEngine::Raster || p.opacity() != 1 ||
-            p.compositionMode() != QPainter::CompositionMode_SourceOver) {
-            firstPaint_ = false;
-            paintWave(p);
-            return;
-        }
-        const auto transform = p.deviceTransform();
-        const qreal dpr = devicePixelRatioF();
-        if (transform.type() > QTransform::TxScale || transform.m11() != dpr ||
-            transform.m22() != dpr || std::floor(transform.dx()) != transform.dx() ||
-            std::floor(transform.dy()) != transform.dy()) {
-            paintWave(p);
-            return;
-        }
-        if (cachedSize_ != size() || cachedWave_.devicePixelRatio() != dpr)
-            cachedWave_ = QImage();
-        if (cachedWave_.isNull()) {
-            // 新数值直接绘制，局部重绘时避免重新生成整幅缓存。
-            constexpr int maxPixels = 2 * 1024 * 1024; // 一张 ARGB 图像的缓存上限为 8 MiB。
-            const qreal w = std::ceil(width() * dpr);
-            const qreal h = std::ceil(height() * dpr);
-            if (event->region() != QRegion(rect()) || p.hasClipping() ||
-                width() < 32 || height() < 40 || w * h > maxPixels) {
-                paintWave(p);
-                return;
-            }
-            cachedWave_ = QImage(static_cast<int>(w), static_cast<int>(h),
-                                 QImage::Format_ARGB32_Premultiplied);
-            if (cachedWave_.isNull()) {
-                paintWave(p);
-                return;
-            }
-            cachedSize_ = size();
-            cachedWave_.setDevicePixelRatio(dpr);
-            cachedWave_.fill(Qt::transparent);
-            QPainter raster(&cachedWave_);
-            paintWave(raster);
-        }
-        // 曲线和边界之间留出横向 10、纵向 15 个逻辑像素。先在实际目标上画带抗锯齿的边缘，
-        // 再复制不透明的缓存内部。
-        const QRect interior(0, 0, width() - (width() * dpr != cachedWave_.width()),
-                             height() - (height() * dpr != cachedWave_.height()));
-        if (!interior.contains(event->region().boundingRect())) {
-            p.fillRect(rect(), QColor("#f3f7fa"));
-            p.setClipRect(interior, Qt::IntersectClip);
-        }
-        p.drawImage(QPointF(), cachedWave_);
-    }
-
-  private:
-    void paintWave(QPainter &p) const {
-        p.fillRect(rect(), QColor("#f3f7fa"));
-        p.setPen(QColor("#5a6a7a"));
-        if (samples_.isEmpty()) {
-            p.drawText(rect(), Qt::AlignCenter,
-                       QStringLiteral("等待电生理数据 · 真实波形格式尚未提供"));
-            return;
-        }
-        double low = 0;
-        double high = 0;
-        for (const auto &v : samples_) {
-            low = std::min(low, v.toDouble());
-            high = std::max(high, v.toDouble());
-        }
-        if (high == low)
-            high = low + 1;
-        QPainterPath path;
-        for (int i = 0; i < samples_.size(); ++i) {
-            const QPointF point(
-                10.0 + (width() - 20.0) * i / std::max<qsizetype>(1, samples_.size() - 1),
-                height() - 15.0 -
-                    (height() - 30.0) * (samples_[i].toDouble() - low) / (high - low));
-            if (i == 0)
-                path.moveTo(point);
-            else
-                path.lineTo(point);
-        }
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setPen(QPen(QColor("#147d92"), 1.5));
-        p.drawPath(path);
-    }
-
-    QJsonArray samples_;
-    bool firstPaint_ = true;
-    bool repeatedSamples_ = false;
-    QSize cachedSize_;
-    QImage cachedWave_;
-};
 } // 匿名命名空间结束
 
 struct V2Window::Impl {
@@ -403,6 +272,7 @@ struct V2Window::Impl {
     QSpinBox *port = nullptr;
     QSpinBox *commandPort = nullptr;
     QSpinBox *epBytes = nullptr;
+    QSpinBox *epReplayRate = nullptr;
     QSpinBox *tools = nullptr;
     QSpinBox *ndiHandoffGuard = nullptr;
     QSpinBox *duration = nullptr;
@@ -425,7 +295,12 @@ struct V2Window::Impl {
     QTableWidget *senderStats = nullptr;
     QTableWidget *acceptance = nullptr;
     QTableWidget *toolsTable = nullptr;
-    WaveView *wave = nullptr;
+    ui::WaveView *wave = nullptr;
+    QSpinBox *epSampleRate = nullptr;
+    int rawSampleRate = 2000;
+    bool timedWaveControls = false;
+    QComboBox *epScale = nullptr;
+    QComboBox *epTimeView = nullptr;
     QTimer timer;
     QJsonObject senderReport;
     QJsonObject receiverReport;
@@ -478,6 +353,8 @@ struct V2Window::Impl {
     struct WidgetFrame {
         unsigned module;
         QJsonObject view;
+        std::shared_ptr<const Bytes> epPayload;
+        bool historical = false;
         std::uint64_t enqueuedUs{};
         unsigned queueDepth{};
         bool inheritedWake{};
@@ -643,17 +520,23 @@ QWidget *V2Window::createSendPage() {
     nr->addWidget(p_->ndiFile);
     nr->addWidget(ndiBrowse);
     right->addRow(QStringLiteral("NDI 回放（空为模拟）"), nr);
-    p_->epOn = new QCheckBox(QStringLiteral("启用电生理 · 50Hz"));
+    p_->epOn = new QCheckBox(QStringLiteral("启用电生理 · 每秒 50 帧"));
     p_->epOn->setChecked(true);
     right->addRow(p_->epOn);
     p_->epBytes = spin(1, 2097152, 204800, "v2EpBytes");
-    right->addRow(QStringLiteral("电生理帧长（字节）"), p_->epBytes);
+    right->addRow(QStringLiteral("模拟帧长（字节）"), p_->epBytes);
     p_->epFile = line({}, "v2EpReplay");
+    p_->epFile->setToolTip(QStringLiteral("单通道波形文件：无文件头，小端 float32，每个采样值的单位为 mV。"));
     auto *epBrowse = new QPushButton(QStringLiteral("选择数据"));
     auto *er = new QHBoxLayout;
     er->addWidget(p_->epFile);
     er->addWidget(epBrowse);
     right->addRow(QStringLiteral("电生理回放（空为模拟）"), er);
+    p_->epReplayRate = spin(0, 1000000, 2000, "v2EpReplayRate");
+    p_->epReplayRate->setSuffix(QStringLiteral(" Hz"));
+    p_->epReplayRate->setSpecialValueText(QStringLiteral("整帧字节回放"));
+    p_->epReplayRate->setToolTip(QStringLiteral("填写原始文件每秒的采样点数。设为 0 可使用旧版整帧字节回放。"));
+    right->addRow(QStringLiteral("文件采样率"), p_->epReplayRate);
     p_->overload = new QCheckBox(QStringLiteral("显式过载测试（容量不足仍运行，验收不放宽）"));
     right->addRow(p_->overload);
     p_->budget = new QLabel;
@@ -768,24 +651,51 @@ QWidget *V2Window::createReceivePage() {
     p_->epState = new QLabel(QStringLiteral("电生理尚未收到"));
     p_->epState->setObjectName("v2EpState");
     p_->epState->setWordWrap(true);
-    p_->epState->setMinimumWidth(250);
-    p_->wave = new WaveView;
-    p_->wave->setMinimumHeight(56);
-    p_->wave->setMaximumHeight(68);
+    p_->wave = new ui::WaveView;
     auto *waveCard = new QFrame;
     waveCard->setObjectName("card");
-    auto *waveLayout = new QHBoxLayout(waveCard);
+    auto *waveLayout = new QVBoxLayout(waveCard);
     waveLayout->setContentsMargins(12, 7, 12, 8);
-    waveLayout->setSpacing(12);
-    auto *waveHead = new QVBoxLayout;
-    waveHead->setSpacing(1);
-    auto *waveTitle = new QLabel(QStringLiteral("电生理字节预览"));
+    auto *waveHead = new QHBoxLayout;
+    auto *waveTitle = new QLabel(QStringLiteral("电生理波形"));
     waveTitle->setObjectName("sectionTitle");
     waveHead->addWidget(waveTitle);
     waveHead->addWidget(p_->epState, 1);
-    waveLayout->addLayout(waveHead, 2);
-    waveLayout->addWidget(p_->wave, 3);
-    rl->addWidget(waveCard);
+    waveHead->addWidget(new QLabel(QStringLiteral("采样率")));
+    p_->epSampleRate = spin(1, 1000000, 2000, "v2EpSampleRate");
+    p_->epSampleRate->setSuffix(QStringLiteral(" Hz"));
+    p_->epSampleRate->setToolTip(QStringLiteral("原始文件不含采样率。请填写每秒采样点数，用于计算横轴时间。"));
+    waveHead->addWidget(p_->epSampleRate);
+    waveHead->addWidget(new QLabel(QStringLiteral("基准刻度")));
+    p_->epScale = new QComboBox;
+    p_->epScale->setObjectName("v2EpScale");
+    for (double step : {0.01, 0.025, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0})
+        p_->epScale->addItem(QStringLiteral("%1 mV/格").arg(step), step);
+    p_->epScale->setCurrentIndex(p_->epScale->findData(0.1));
+    waveHead->addWidget(p_->epScale);
+    waveHead->addWidget(new QLabel(QStringLiteral("横轴")));
+    p_->epTimeView = new QComboBox;
+    p_->epTimeView->setObjectName("v2EpTimeView");
+    p_->epTimeView->addItem(QStringLiteral("整帧展开"), true);
+    p_->epTimeView->addItem(QStringLiteral("等比方格"), false);
+    waveHead->addWidget(p_->epTimeView);
+    connect(p_->epTimeView, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (p_->wave->isTimedReplay())
+            p_->wave->setStreamOverview(index == 1);
+        else
+            p_->wave->setFitFrame(index == 0);
+    });
+    connect(p_->epSampleRate, &QSpinBox::valueChanged, this, [this](int rate) {
+        p_->rawSampleRate = rate;
+        p_->wave->setSampleRateHz(rate);
+    });
+    connect(p_->epScale, &QComboBox::currentIndexChanged, this, [this] {
+        p_->wave->setMillivoltsPerDivision(p_->epScale->currentData().toDouble());
+    });
+    waveLayout->addLayout(waveHead);
+    waveLayout->addWidget(p_->wave, 1);
+    p_->wave->setToolTip(QStringLiteral("滚轮缩放，按住左键拖动时间和电压轴，双击恢复默认视野。"));
+    rl->addWidget(waveCard, 1);
     p_->statusState = new QLabel(QStringLiteral("状态尚未收到"));
     p_->statusState->setObjectName("v2StatusState");
     p_->statusState->setWordWrap(true);
@@ -866,7 +776,7 @@ void V2Window::initializeControls() {
         QSettings().setValue("v2/networkMbps", p_->profile->currentData());
         updateBudget();
     });
-    for (auto *s : {p_->epBytes, p_->tools, p_->pathLimit})
+    for (auto *s : {p_->epBytes, p_->epReplayRate, p_->tools, p_->pathLimit})
         connect(s, &QSpinBox::valueChanged, this, [this] {
             updateBudget();
         });
@@ -937,6 +847,8 @@ v2::Config V2Window::selectedConfig() const {
     c.allowOversubscribed = p_->overload->isChecked();
     c.ndiReplayFile = p_->ndiFile->text().trimmed().toStdString();
     c.epReplayFile = p_->epFile->text().trimmed().toStdString();
+    if (!c.epReplayFile.empty())
+        c.epReplaySampleRateHz = static_cast<unsigned>(p_->epReplayRate->value());
     c.initialNdiId = p_->nextNdi;
     c.initialEpId = p_->nextEp;
     c.initialStatusSequence = p_->nextStatus;
@@ -957,8 +869,8 @@ void V2Window::updateBudget() {
         const auto ndiSize =
             p_->ndiFile->text().isEmpty() ? 0 : QFileInfo(p_->ndiFile->text()).size();
         const auto epSize = p_->epFile->text().isEmpty() ? 0 : QFileInfo(p_->epFile->text()).size();
-        const auto b =
-            v2::preflight(c, static_cast<std::size_t>(ndiSize), static_cast<std::size_t>(epSize));
+        const auto epPayload = epSize > 0 ? v2::epReplayPayloadBytes(c, epSize) : 0;
+        const auto b = v2::preflight(c, static_cast<std::size_t>(ndiSize), epPayload);
         const auto verdict =
             b.feasible ? QStringLiteral(
                              "容量预检通过；主机停顿、状态突发、设备时序和物理出线仍需独立验证。")
@@ -1142,6 +1054,28 @@ void V2Window::presentReceiverReport(const QJsonObject &report) {
     applyReceiverView(report["display"].toObject());
 }
 
+void V2Window::syncWaveControls() {
+    const bool timed = p_->wave->isTimedReplay();
+    if (timed != p_->timedWaveControls) {
+        p_->timedWaveControls = timed;
+        p_->epSampleRate->setEnabled(!timed);
+        p_->epSampleRate->setToolTip(timed ? QStringLiteral("本次回放采用发送端的文件采样率。")
+                                           : QStringLiteral("无采样率信息的单帧数据使用此设置。"));
+        const QSignalBlocker block(p_->epTimeView);
+        p_->epTimeView->setItemText(0, timed ? QStringLiteral("跟随最新") : QStringLiteral("整帧展开"));
+        p_->epTimeView->setItemText(1, timed ? QStringLiteral("全程概览") : QStringLiteral("等比方格"));
+        p_->epTimeView->setCurrentIndex(0);
+        if (timed)
+            p_->wave->setStreamOverview(false);
+        else {
+            p_->wave->setFitFrame(true);
+            p_->wave->setSampleRateHz(p_->rawSampleRate);
+        }
+    }
+    const QSignalBlocker block(p_->epSampleRate);
+    p_->epSampleRate->setValue(timed ? p_->wave->sampleRateHz() : p_->rawSampleRate);
+}
+
 std::uint64_t V2Window::applyReceiverView(const QJsonObject &view, unsigned observedModule) {
     if (view == p_->lastDisplay)
         return 0;
@@ -1177,11 +1111,28 @@ std::uint64_t V2Window::applyReceiverView(const QJsonObject &view, unsigned obse
         const auto freshness = stopped                ? QStringLiteral("接收已停止")
                                : ep["stale"].toBool() ? QStringLiteral("已过期")
                                                       : QStringLiteral("最近已消费");
-        p_->epState->setText(
-            QStringLiteral("电生理帧 %1，%2 字节；%3；%4")
-                .arg(text(ep["frame_id"]), text(ep["bytes"]), freshness,
-                     ep["format"].toString(QStringLiteral("业务布局未知，不能判定真实波形"))));
-        p_->wave->showSamples(ep["stale"].toBool() ? QJsonArray{} : ep["samples"].toArray());
+        if (ep["timed_replay"].toBool() && p_->wave->isTimedReplay()) {
+            const auto rate = p_->wave->sampleRateHz();
+            const auto position = p_->wave->historyFirstSample() + p_->wave->sampleCount();
+            const auto state = p_->wave->replayEndSeen() ? QStringLiteral("已到文件末尾")
+                               : stopped                 ? QStringLiteral("接收已停止")
+                               : ep["stale"].toBool()     ? QStringLiteral("等待后续采样")
+                                                         : QStringLiteral("回放中");
+            p_->epState->setText(QStringLiteral("%1 · %2 / %3 s")
+                                     .arg(state)
+                                     .arg(double(position) / rate, 0, 'f', 2)
+                                     .arg(double(p_->wave->totalSamples()) / rate, 0, 'f', 2));
+        } else if (ep.contains("frame_id")) {
+            p_->epState->setText(QStringLiteral("帧 %1 · %2 字节 · %3")
+                                     .arg(text(ep["frame_id"]), text(ep["bytes"]), freshness));
+        }
+        if (!p_->wave->isTimedReplay()) {
+            if (stopped || ep["stale"].toBool())
+                p_->wave->clear(freshness);
+            else if (observedModule != v2::EpModule &&
+                     ep["frame_id"] != p_->lastDisplay["ep"].toObject()["frame_id"])
+                p_->wave->clear();
+        }
     }
     if (p_->lastDisplay.isEmpty() || stopChanged || view["status"] != p_->lastDisplay["status"]) {
         const auto status = view["status"].toObject();
@@ -1333,8 +1284,31 @@ void V2Window::refreshReceiver(ui::WidgetFrameDrain drain, std::uint64_t drainWa
             static_cast<std::uint64_t>(frame.view["host_completed_us"].toInteger());
         auto view = p_->lastDisplay;
         view["stopped"] = false;
-        view[frame.module == 1 ? "ndi" : "ep"] = frame.view;
+        if (frame.module == v2::EpModule) {
+            p_->wave->showPayload(frame.epPayload);
+            syncWaveControls();
+            auto ep = frame.historical ? view["ep"].toObject() : frame.view;
+            ep["sample_count"] = static_cast<qint64>(p_->wave->sampleCount());
+            if (p_->wave->isTimedReplay()) {
+                ep["timed_replay"] = true;
+                ep["total_samples"] = static_cast<qint64>(p_->wave->totalSamples());
+                ep["history_start"] = static_cast<qint64>(p_->wave->historyFirstSample());
+                ep["received_in_history"] = static_cast<qint64>(p_->wave->receivedSampleCount());
+                ep["end_seen"] = p_->wave->replayEndSeen();
+            }
+            if (p_->wave->sampleCount())
+                ep["format"] = QStringLiteral("float32le");
+            if (!p_->wave->payloadStatus().isEmpty())
+                ep["preview_status"] = p_->wave->payloadStatus();
+            else
+                ep.remove("preview_status");
+            view["ep"] = ep;
+        } else {
+            view["ndi"] = frame.view;
+        }
         const auto updated = applyReceiverView(view, frame.module);
+        if (frame.historical)
+            continue;
         if (frame.enqueuedUs && updated)
             p_->worstWidgetFrame[index].retainWorst({
                 p_->displayedIds[index], frame.queueDepth, drain, completed, frame.enqueuedUs,
@@ -1380,7 +1354,24 @@ QJsonObject V2Window::receiverReportForExport() const {
         report.insert(it.key(), it.value());
     if (report.isEmpty())
         return report;
-    report["display"] = p_->lastDisplay;
+    auto display = p_->lastDisplay;
+    auto ep = display["ep"].toObject();
+    if (ep["format"] == QStringLiteral("float32le")) {
+        ep["unit"] = QStringLiteral("mV");
+        ep["sample_rate_hz"] = p_->wave->sampleRateHz();
+        ep["mv_per_division"] = p_->wave->voltagePerDivision();
+        ep["ms_per_division"] = p_->wave->millisecondsPerDivision();
+        ep["zoom_factor"] = p_->wave->zoomFactor();
+        if (p_->wave->isManualView())
+            ep["time_view"] = "manual";
+        else if (p_->wave->isTimedReplay())
+            ep["time_view"] = p_->epTimeView->currentIndex() || p_->wave->replayEndSeen()
+                                  ? "overview" : "follow";
+        else
+            ep["time_view"] = p_->epTimeView->currentIndex() == 0 ? "fit_frame" : "square_grid";
+        display["ep"] = ep;
+    }
+    report["display"] = display;
     std::array<std::uint64_t, 2> drops;
     {
         std::lock_guard<std::mutex> lock(p_->receiverMutex);
@@ -1680,7 +1671,8 @@ void V2Window::toggleReceiver() {
     p_->previewRequest = {};
     p_->toolsTable->setRowCount(0);
     p_->epState->setText(QStringLiteral("电生理尚未收到"));
-    p_->wave->showSamples({});
+    p_->wave->clear();
+    syncWaveControls();
     p_->statusState->setText(QStringLiteral("状态尚未收到"));
     p_->association->setText(QStringLiteral("等待两个模块的新数据"));
     const auto generation = ++p_->receiverGeneration;
@@ -1709,10 +1701,18 @@ void V2Window::toggleReceiver() {
             v2::Receiver receiver(true, [] {
                 return monotonicUs();
             });
-            receiver.setFrameConsumer(
-                [this, generation, &receiver](const v2::Frame &frame, std::uint64_t completed) {
-                    auto view =
-                        frame.moduleId == 1 ? ndiDisplay(receiver.latestNdi()) : epDisplay(frame);
+            auto queueFrame =
+                [this, generation, &receiver](const v2::Frame &frame, std::uint64_t completed,
+                                              const std::shared_ptr<const v2::Frame> &epOwner,
+                                              bool historical) {
+                    QJsonObject view;
+                    std::shared_ptr<const Bytes> epPayload;
+                    if (frame.moduleId == v2::EpModule) {
+                        epPayload = std::shared_ptr<const Bytes>(epOwner, &epOwner->bytes);
+                        view["bytes"] = static_cast<qint64>(epPayload->size());
+                    } else {
+                        view = ndiDisplay(receiver.latestNdi());
+                    }
                     view["frame_id"] = static_cast<qint64>(frame.frameId);
                     view["host_completed_us"] = static_cast<qint64>(completed);
                     view["stale"] = false;
@@ -1736,7 +1736,8 @@ void V2Window::toggleReceiver() {
                             ++p_->widgetQueueDrops[frame.moduleId - 1];
                             return;
                         }
-                        p_->widgetFrames.push_back({frame.moduleId, std::move(view)});
+                        p_->widgetFrames.push_back(
+                            {frame.moduleId, std::move(view), std::move(epPayload), historical});
                         notify = !p_->widgetWakePosted;
                         if (p_->options.fragmentTrace) {
                             auto &item = p_->widgetFrames.back();
@@ -1759,7 +1760,14 @@ void V2Window::toggleReceiver() {
                         if (wake)
                             wake->postReturned.store(monotonicUs());
                     }
-                });
+                };
+            receiver.setFrameConsumer([&](const v2::Frame &frame, std::uint64_t completed) {
+                queueFrame(frame, completed,
+                           frame.moduleId == v2::EpModule ? receiver.latestEpFrame() : nullptr, false);
+            });
+            receiver.setLateEpConsumer([&](std::shared_ptr<const v2::Frame> frame, std::uint64_t completed) {
+                queueFrame(*frame, completed, frame, true);
+            });
             std::uint32_t peer = 0;
             quint16 peerPort = 0;
             bool pinned = false;

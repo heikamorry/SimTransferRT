@@ -1,5 +1,6 @@
 #include "v2/Receiver.h"
 #include "protocol/Checksum.h"
+#include "sources/EpReplayChunk.h"
 #include <iostream>
 #include <stdexcept>
 using namespace rt::v2;
@@ -22,6 +23,25 @@ Frame make(std::uint8_t module, std::uint32_t id, std::size_t bytes, std::uint64
 void deliver(Receiver &r, const Frame &f, std::uint16_t i, std::uint64_t now, bool retry = false) {
     auto p = encodeData(f, i, retry);
     r.receive(p.bytes.data(), p.size, now);
+}
+
+void recoveredReplayChunkKeepsCurrentFrame() {
+    Receiver r(false);
+    unsigned repairs = 0;
+    r.setLateEpConsumer([&](std::shared_ptr<const Frame> frame, std::uint64_t) {
+        check(frame->frameId == 12, "late callback admitted an unrelated replay");
+        ++repairs;
+    });
+    auto send = [&](unsigned id, unsigned stream, unsigned first) {
+        Frame f{EpModule, id, id, rt::ep::makeReplayChunk(stream, 2000, 120, first, 40)};
+        deliver(r, f, 0, id);
+    };
+    send(13, 2, 80);
+    send(12, 2, 40);
+    send(11, 1, 0);
+    check(repairs == 1 && r.latestEpFrame()->frameId == 13 &&
+              r.snapshot(100).modules[1].consumed == 1,
+          "history repair must keep the newest live frame and its accounting");
 }
 
 Nack unpack(const rt::Datagram &p) {
@@ -253,6 +273,7 @@ void testBoundedExpiryHistory() {
 
 int main() {
     try {
+        recoveredReplayChunkKeepsCurrentFrame();
         testOutOfOrderWindow(6);
         testOutOfOrderWindow(1);
         testObservedGapDuringBatch();

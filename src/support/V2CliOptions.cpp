@@ -104,6 +104,8 @@ CliOptions parseV2Options(int argc, char **argv) {
             o.config.ndiReplayFile = value();
         else if (a == "--ep-replay")
             o.config.epReplayFile = value();
+        else if (a == "--ep-sample-rate")
+            o.config.epReplaySampleRateHz = static_cast<unsigned>(number(value(), 1000000));
         else if (a == "--no-ndi")
             o.config.ndiEnabled = false;
         else if (a == "--no-ep")
@@ -183,6 +185,7 @@ std::string v2CliHelp() {
            "  --allowed-nack-ip 127.0.0.1 --allowed-nack-port 0\n"
            "  --ep-bytes 204800 --ndi-tools 4 --ndi-hz 60 --ep-hz 50\n"
            "  --ndi-replay reply.bx --ep-replay frame.bin (default: simulated inputs)\n"
+           "  --ep-sample-rate Hz (1..1000000: play float32le file once; 0/default: repeat raw frame)\n"
            "  --no-ndi --no-ep --duration 600 --frames 0 (0=continuous)\n"
            "  --observed-link-mbps 0 --path-limit-mbps 0 (0=unknown, not measured)\n"
            "  --ndi-start-id 1 --ep-start-id 1 --status-start-seq 1\n"

@@ -380,6 +380,7 @@ std::string report(const State &s) {
       << ",\"path_limit_mbps\":" << s.config.pathLimitMbps << ",\"ndi_tools\":" << s.config.ndiTools
       << ",\"ep_bytes\":" << s.config.epBytes << ",\"ndi_hz\":" << s.config.ndiHz
       << ",\"ep_hz\":" << s.config.epHz
+      << ",\"ep_replay_sample_rate_hz\":" << s.config.epReplaySampleRateHz
       << ",\"ndi_enabled\":" << (s.config.ndiEnabled ? "true" : "false")
       << ",\"ep_enabled\":" << (s.config.epEnabled ? "true" : "false")
       << ",\"duration_us\":" << s.config.durationUs << ",\"frame_limit\":" << s.config.frameLimit

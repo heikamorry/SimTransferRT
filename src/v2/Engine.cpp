@@ -59,55 +59,74 @@ PreparedPtr prepareFrame(Frame frame, std::uint64_t planned, std::uint64_t sampl
 }
 
 StaticEpPayload::StaticEpPayload(Bytes data) {
+    // 将 data 移入 EP 模板帧。帧号和时间戳先用 0 占位，取包时在报文副本中填入本次采样的值。
     Frame base{EpModule, 0, 0, std::move(data)};
+    // 计算整帧 CRC 并将各分片编码为 DATA 报文，保存只读结果供后续采样共享。
     payload_ = std::make_shared<const EncodedPayload>(base);
 }
 
 // 静态 EP 负载沿用同一组分片，每次采样只生成本帧的身份信息及 CRC 修正量。
 PreparedPtr StaticEpPayload::sample(std::uint32_t id, std::uint64_t planned,
                                     std::uint64_t sampled) const {
+    // 为本次采样创建预备帧，并记录模块号和帧号。
     auto p = std::make_shared<PreparedFrame>();
     p->moduleId = EpModule;
     p->frameId = id;
-    p->timestampUs = sampled;
-    p->plannedSampleUs = planned;
-    p->sampleUs = sampled;
-    p->payload = payload_;
+    p->timestampUs = sampled; // 将实际采样时刻用作随 DATA 报文发送的协议时间戳。
+    p->plannedSampleUs = planned; // 主机原定的采样时刻，供发送调度使用。
+    p->sampleUs = sampled; // 主机实际采样打点，用于计算首发截止时间和耗时。
+
+    p->payload = payload_; // 共享构造阶段已编码好的只读分片模板。
+    // 计算改写帧号和时间戳后的包尾 CRC 异或修正量，供取包时应用到报文副本。
     p->stamp = makeDataStamp(payload_->packets, id, sampled);
+
+    // 帧信息和 CRC 修正量准备好后，用主机单调时钟记录就绪时刻。
     p->readyUs = rt::monotonicUs();
-    return p;
+    return p; // 返回只读预备帧，供发送侧使用。
 }
 
+// 将一帧记入账本，供收发两端比较各项汇总值。
 void Ledger::add(const PreparedFrame &p) {
-    ++count;
-    idSum += p.frameId;
-    crcSum += p.payload->crc;
-    stampSum += p.timestampUs;
+    ++count; // 已入账帧数加一。
+    idSum += p.frameId; // 累加本帧的帧号。
+    crcSum += p.payload->crc; // 累加整帧原始负载的 CRC32。
+    stampSum += p.timestampUs; // 累加随 DATA 报文发送的协议时间戳。
 }
 
+// 先保存配置，再按配置和实时链路速率计算初始发送预算，并设置 STATUS 的起始序号。
 Engine::Engine(Config c, unsigned liveLinkMbps)
     : config_(std::move(c)), rate_(effectiveMbps(config_, liveLinkMbps)),
       nextStatus_(config_.initialStatusSequence) {
-    validateConfig(config_);
-    worst_.reserve(MaxPacketEvents);
-    initialDeadlineEvents_.reserve(32);
+    validateConfig(config_); // 配置无效时抛出异常，中止构造。
+    worst_.reserve(MaxPacketEvents); // 为延迟评分较高的报文事件预留容量。
+    initialDeadlineEvents_.reserve(32); // 为首发超期最严重的帧预留记录容量。
+
+    // 启用交接跟踪时，为 NDI 和 EP 各预留 32 条首片等待记录。
     if (config_.handoffTrace)
         for (auto &events : worstFirstDispatch_)
             events.reserve(32);
     if (config_.fragmentTrace) {
+        // 为每个模块实际创建一个首发跨度直方图，便于按模块下标更新。
         fragmentSpanHistograms_.resize(caches_.size());
+        // 为全局发包间隔超限的报文对预留明细容量。
         globalGapViolationPairs_.reserve(MaxGlobalGapViolationPairs);
+        // 每条明细最多关联一帧 EP 数据，按同一上限预留帧记录容量。
         gapPreviousEpFrames_.reserve(MaxGlobalGapViolationPairs);
     }
 }
 
+// 处理缓存淘汰或发送停止时的结算。stopping 为真表示发送停止，否则表示缓存淘汰。
 void Engine::cancel(Slot &s, bool stopping) {
-    s.duplicatePending = false;
-    auto &m = stats_[s.p->moduleId - 1];
+    s.duplicatePending = false; // 取消尚未提交的注入重复包。
+    auto &m = stats_[s.p->moduleId - 1]; // 取本帧所属模块的统计。
+
+    // pending 表示在途调度属于本帧，original 则进一步限定为首发分片。
     const bool pending = inFlight_ && inFlight_->slot.get() == &s;
     const bool original = pending && !inFlight_->retry && !inFlight_->duplicate;
+    // 从总片数扣除已结算的首发尝试和当前在途首发，得到尚未提交的首发分片数。
     const auto left = s.p->payload->packets.size() - s.next - (original ? 1 : 0);
-    // 即使该帧已退出缓存，已经交给传输层的最后一片仍可能成功。剩余未发数需扣除这个在途首发。
+
+    // 停止时将尚未结算的帧记为首发不完整。缓存淘汰时，若只剩最后一片首发在途，则等它完成后再结算。
     if (!s.finalized && (stopping || !original || left)) {
         ++m.initialIncomplete;
         if (stopping)
@@ -115,14 +134,18 @@ void Engine::cancel(Slot &s, bool stopping) {
         else
             m.unsentEvicted += left;
         s.finalized = true;
+        // 结束关联的 EP 帧明细对整帧首发结算的等待。
         if (s.gapEpFrameIndex)
             gapPreviousEpFrames_[*s.gapEpFrameIndex].awaitingFinalize = false;
     }
+
+    // 淘汰时，集合中已提交的在途补发仍可完成，因此从取消数中扣除它。
+    // 停止时，集合中尚未结算的补发全部计入取消。
     m.retryCancelled +=
         s.pendingRetries.size() -
         (!stopping && pending && inFlight_->retry && s.pendingRetries.count(inFlight_->index) ? 1
                                                                                               : 0);
-    s.pendingRetries.clear();
+    s.pendingRetries.clear(); // 清理本帧的补发去重下标，由调用方清理全局补发队列。
 }
 
 void Engine::submit(PreparedPtr p, FrameHandoff handoff) {

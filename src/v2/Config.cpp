@@ -1,4 +1,4 @@
-#include "v2/Config.h"
+#include "v2/Config.h"      
 #include "core/SamplingClock.h"
 #include "sources/EpReplayChunk.h"
 #include <algorithm>
@@ -39,7 +39,7 @@ std::string networkProfileName(unsigned mbps) {
 
 // 帧负载只算一次，每个分片另外计入 102 字节的协议与链路开销，以估算传输占用。
 std::uint64_t wireBytes(std::size_t n) {
-    return n + 102ULL * rt::fragmentCount(n);
+    return n + 102ULL * rt::fragmentCount(n);   //计算NDI和EP各帧的负载
 }
 
 unsigned effectiveMbps(const Config &c, unsigned liveLinkMbps) {
@@ -55,33 +55,32 @@ unsigned effectiveMbps(const Config &c, unsigned liveLinkMbps) {
 
 void validateConfig(const Config &c) {
     if (c.sampleLeadCapUs < 80 || c.sampleLeadCapUs > 4000)
-        throw std::invalid_argument("Sampling wake lead cap must be 80..4000 us");
+        throw std::invalid_argument("Sampling wake lead cap must be 80..4000 us"); //采样线程唤醒时间区间设定
     if (c.ndiHandoffGuardUs > 400)
-        throw std::invalid_argument("NDI handoff guard must be 0..400 us");
+        throw std::invalid_argument("NDI handoff guard must be 0..400 us");//NDI采样交接提前量区间设定
     if (c.linkMbps != 100 && c.linkMbps != 1000 && c.linkMbps != 2500)
-        throw std::invalid_argument("V2 requires one of three network profiles");
+        throw std::invalid_argument("V2 requires one of three network profiles");//传输链路网络速率设定
     if (!c.targetPort)
-        throw std::invalid_argument("target port must be nonzero");
+        throw std::invalid_argument("target port must be nonzero");//需明确设定目标端口
     if (!c.ndiEnabled && !c.epEnabled && !c.statusIntervalUs)
-        throw std::invalid_argument("at least one data source or periodic status must be enabled");
-    // 仅发送状态时，--frames 不会计数。要自动结束，需用 --duration 指定运行时长。
+        throw std::invalid_argument("at least one data source or periodic status must be enabled");//至少需要一个待传输模块或状态快照间隔
     if (!c.ndiEnabled && !c.epEnabled && c.frameLimit && !c.durationUs)
         throw std::invalid_argument(
-            "--frames counts data samples; use --duration to bound a status-only run");
+            "--frames counts data samples; use --duration to bound a status-only run");//仅发送状态消息时，要让会话自动结束，需要指定 --duration
     if (!c.ndiHz || c.ndiHz > 1000 || !c.epHz || c.epHz > 1000)
-        throw std::invalid_argument("source rate must be 1..1000 Hz");
+        throw std::invalid_argument("source rate must be 1..1000 Hz");  //两种数据的采样帧率必须设定在0~1000之间
     if (c.epReplaySampleRateHz > ep::MaxSampleRateHz)
-        throw std::invalid_argument("EP replay sample rate exceeds 1000000 Hz");
+        throw std::invalid_argument("EP replay sample rate exceeds 1000000 Hz");    //ep回放采样帧率必须小于设定最大采样帧率(1000000Hz)
     if (c.ndiTools > 255)
         throw std::invalid_argument(
-            "BX tool record count must be 0..255; actual hardware capacity is separate");
+            "BX tool record count must be 0..255; actual hardware capacity is separate");   //NDI工具必须少于255个
     if (!c.epBytes || c.epBytes > rt::MaxFrameBytes)
-        throw std::invalid_argument("EP payload must be 1..2097152 bytes");
+        throw std::invalid_argument("EP payload must be 1..2097152 bytes");     //ep每帧的负载必须在1~2097152之间
     if (c.faultModule != 1 && c.faultModule != 2)
-        throw std::invalid_argument("fault module must be 1 or 2");
+        throw std::invalid_argument("fault module must be 1 or 2");     //故障模拟必须挂载到NDI或EP上
 }
 
-// 计算 EP 回放的最大单帧负载。定时回放计入回放头，网络开销由 wireBytes 另算。
+//计算 EP 回放的最大单帧有效载荷
 std::size_t epReplayPayloadBytes(const Config &c, std::uint64_t fileBytes) {
     if (!c.epEnabled || c.epReplayFile.empty())
         return 0;
@@ -103,7 +102,7 @@ std::size_t epReplayPayloadBytes(const Config &c, std::uint64_t fileBytes) {
 
 // 若已知回放或设备的实际帧长，优先按实长估算。先算每帧上线耗时，再乘各源频率得平均带宽需求。
 Preflight preflight(const Config &c, std::size_t ndi, std::size_t ep, unsigned liveLinkMbps) {
-    validateConfig(c);
+    validateConfig(c);  //
     Preflight p;
     p.selectedMbps = c.linkMbps;
     p.effectiveMbps = effectiveMbps(c, liveLinkMbps);
@@ -122,14 +121,16 @@ Preflight preflight(const Config &c, std::size_t ndi, std::size_t ep, unsigned l
                       (c.statusIntervalUs ? 110.0 * 8 * 1000000 / c.statusIntervalUs : 0);
     p.utilization = p.bitsPerSecond / (p.effectiveMbps * 1000000.0);
     p.feasible = p.utilization <= 1.0 && p.ndiWireUs <= 15000 && p.epWireUs <= 18000 &&
-                 p.synchronousWireUs <= 18000;
+                 p.synchronousWireUs <= 18000;//即链路占用率小于100%，ndi数据的预计链路传输时间小于15000微秒，ep数据的预计链路传输时间小于18000微秒
     p.reason =
         p.feasible
             ? "Capacity screening only; host stalls, state bursts, device timing and physical "
               "egress remain unverified"
-            : "Declared load exceeds average capacity or 15/18 ms minimum serialization budget";
+            : "Declared load exceeds average capacity or 15/18 ms minimum serialization budget";//true:此结果仅用于链路容量预检。
+                                                                                                //主机停顿、状态消息突发、设备时序以及数据包在物理链路上的实际发送情况仍待验证.false:
+                                                                                                //配置的负载超过了链路的平均承载能力，或者帧的最短上线传输时间超过了 15/18 毫秒的预算。
     if (p.feasible && p.synchronousWireUs > 17000)
-        p.reason += "; less than 1 ms simultaneous-frame wire margin";
+        p.reason += "; less than 1 ms simultaneous-frame wire margin";  //两路数据帧同时待发时，传输时间余量不足 1 毫秒
     return p;
 }
 

@@ -18,8 +18,8 @@ Release 步骤构建中文 GUI、两个命令行程序和正式环回测试驱�
 
 ```bash
 cd build/linux-release/packages
-sha256sum -c simtransferrt_0.3.2_arm64.deb.sha256
-sudo apt install ./simtransferrt_0.3.2_arm64.deb
+sha256sum -c simtransferrt_0.3.3_arm64.deb.sha256
+sudo apt install ./simtransferrt_0.3.3_arm64.deb
 ```
 
 做真机时序验收时，在树莓派已登录的桌面终端回到项目根目录，执行 `bash scripts/linux-release.sh soak`，保持接收页可见。测试通过同一套应用控件在 `127.0.0.1` 收发 600 秒，日志会给出 `joint.json` 和 `run.json` 路径。前者保留每项验收的实测值和判定，后者记录架构、程序哈希和运行条件。物理网口收发需要另做两机测试。
@@ -75,6 +75,8 @@ cmake --install build\windows-release --prefix dist\model-preview
 ```
 
 ### Windows x64 Release
+
+[V0.3.3 发布说明](docs/RELEASE_0.3.3.md) · [下载安装向导](https://github.com/heikamorry/SimTransferRT/releases/tag/v0.3.3)
 
 在配好上述依赖的 x64 Windows 构建机上安装 Python 3.11 或更新版本及 .NET SDK 9 或更新版本，运行：
 

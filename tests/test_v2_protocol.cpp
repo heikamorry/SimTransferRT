@@ -1,4 +1,5 @@
 #include "protocol/V2PacketCodec.h"
+#include "protocol/NdiFrameStatus.h"
 #include "protocol/PacketCodec.h"
 #include "protocol/Checksum.h"
 #include "sources/AuroraCodec.h"
@@ -34,6 +35,70 @@ std::string hex(const std::uint8_t *p, std::size_t n) {
     for (std::size_t i = 0; i < n; ++i)
         o << std::setw(2) << unsigned(p[i]);
     return o.str();
+}
+
+void ndiStatusLayout() {
+    using namespace rt::v2;
+    NdiFrameStatus status;
+    status.values = {1, 0, 1, 2, 1, 2, 3};
+    const rt::Bytes seven{1, 0, 1, 2, 1, 2, 3};
+    const auto bx = rt::aurora::generateSample(2, 16);
+    require(encodeNdiStatusPrefix(status) == seven, "unbound appendix has exactly seven bytes");
+    status.roles = {{std::uint8_t{0xf0}, NdiToolRole::Cs}, {std::uint8_t{7}, NdiToolRole::Pfa}};
+    const rt::Bytes mapped{1, 0, 1, 2, 1, 2, 3, 'H', 'M', 2, 0, 7, 1, 0xf0, 2};
+    require(encodeNdiStatusPrefix(status) == mapped, "incorrect handle-role wire layout");
+    auto withBx = [&](rt::Bytes prefix) {
+        prefix.insert(prefix.end(), bx.begin(), bx.end());
+        return prefix;
+    };
+    auto plain = decodeNdiStatusPrefix(withBx(seven));
+    auto bound = decodeNdiStatusPrefix(withBx(mapped));
+    require(plain.bxOffset == 7 && plain.status && plain.status->roles.empty() &&
+                bound.bxOffset == mapped.size() && bound.status &&
+                bound.status->values == status.values && bound.status->roles == status.roles,
+            "status snapshot or offset did not survive decoding");
+    const auto legacy = decodeNdiStatusPrefix(bx);
+    require(legacy.bxOffset == 0 && !legacy.status, "legacy BX manufactured a status snapshot");
+
+    // 附件表中的数值逐项独立枚举，避免编解码器共享一张有误的值表后仍能互相通过。
+    constexpr std::array<unsigned, 7> limits{1, 1, 1, 2, 2, 2, 3};
+    for (std::size_t i = 0; i < limits.size(); ++i) {
+        auto value = seven;
+        for (unsigned v = 0; v <= limits[i]; ++v) {
+            value[i] = static_cast<std::uint8_t>(v);
+            require(decodeNdiStatusPrefix(withBx(value)).status->values[i] == v,
+                    "documented status value rejected");
+        }
+        value[i] = static_cast<std::uint8_t>(limits[i] + 1);
+        rejects([&] {
+            decodeNdiStatusPrefix(withBx(value));
+        });
+    }
+    for (auto patch :
+         {std::pair<unsigned, unsigned>{8, 'X'}, {9, 0}, {10, 1}, {12, 0}, {13, 7}, {14, 3}}) {
+        auto malformed = mapped;
+        malformed[patch.first] = static_cast<std::uint8_t>(patch.second);
+        rejects([&] {
+            decodeNdiStatusPrefix(withBx(malformed));
+        });
+    }
+    rejects([&] {
+        decodeNdiStatusPrefix(mapped);
+    });
+    rejects([&] {
+        decodeNdiStatusPrefix(seven);
+    });
+    for (unsigned h = 0; h < 256; ++h)
+        status.roles[static_cast<std::uint8_t>(h)] = NdiToolRole::Pfa;
+    auto all = encodeNdiStatusPrefix(status);
+    require(all[9] == 0 && all[10] == 1 &&
+                decodeNdiStatusPrefix(withBx(all)).status->roles == status.roles,
+            "full 8-bit handle space must not wrap the map count");
+    require(ndiPayloadBytes(rt::MaxFrameBytes - all.size(), status) == rt::MaxFrameBytes,
+            "inclusive frame size limit with status header");
+    rejects([&] {
+        ndiPayloadBytes(rt::MaxFrameBytes - all.size() + 1, status);
+    });
 }
 
 // 为独立实现提供按十六进制交换的固定报文。测试可跨语言比较实际字节，覆盖字节序、长度和 CRC。
@@ -113,6 +178,7 @@ int main(int argc, char **argv) {
             std::cout << hex(d.bytes.data(), d.size) << '\n';
             return 0;
         }
+        ndiStatusLayout();
         for (auto size :
              {std::size_t(1), std::size_t(1436), std::size_t(1437), std::size_t(2097152)})
             for (auto module : {1, 2}) {

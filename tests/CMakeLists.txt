@@ -17,7 +17,7 @@ endif()
 
 if(SIM_WITH_QT)
     add_executable(SimRtV2UiTests test_v2_ui.cpp
-        ../src/ui/V2Window.cpp ../src/ui/V2Window.h
+        ../src/ui/V2Window.cpp ../src/ui/V2Window.h ../src/ui/NdiStatusPanel.cpp
         ../resources/resources.qrc)
     target_link_libraries(SimRtV2UiTests PRIVATE sim_rt_v2 sim_rt_asio sim_ep_waveview)
     add_test(NAME rt_v2_ui COMMAND SimRtV2UiTests)
@@ -51,7 +51,7 @@ if(SIM_WITH_QT AND SIM_MODEL_PREVIEW)
     set_tests_properties(local_model_formats PROPERTIES TIMEOUT 120)
     find_package(Qt6 REQUIRED COMPONENTS Test)
     add_executable(SimModelGuiTests test_model_gui.cpp
-        ../src/ui/V2Window.cpp ../resources/resources.qrc)
+        ../src/ui/V2Window.cpp ../src/ui/NdiStatusPanel.cpp ../resources/resources.qrc)
     target_link_libraries(SimModelGuiTests PRIVATE sim_model_ui sim_rt_asio sim_ep_waveview Qt6::Test)
     add_dependencies(SimModelGuiTests model_fixtures)
     sim_stage_model_runtime(SimModelGuiTests)
@@ -62,7 +62,7 @@ if(SIM_WITH_QT AND SIM_MODEL_PREVIEW)
     endif()
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(SimAppMemoryTests EXCLUDE_FROM_ALL test_app_memory.cpp
-            ../src/ui/V2Window.cpp ../src/ui/V2Window.h ../resources/resources.qrc)
+            ../src/ui/V2Window.cpp ../src/ui/V2Window.h ../src/ui/NdiStatusPanel.cpp ../resources/resources.qrc)
         target_link_libraries(SimAppMemoryTests PRIVATE sim_model_ui sim_rt_asio sim_ep_waveview Qt6::Test)
         if(WIN32)
             target_link_libraries(SimAppMemoryTests PRIVATE psapi)

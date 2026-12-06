@@ -25,6 +25,83 @@ void deliver(Receiver &r, const Frame &f, std::uint16_t i, std::uint64_t now, bo
     r.receive(p.bytes.data(), p.size, now);
 }
 
+// 旧模型对象可以串接多条裸 BX。即使尾片先到，也只在完整重组后发布最后一条回复。
+void legacyBxObjectReassembled() {
+    Receiver receiver(true, [] { return std::uint64_t{110}; });
+    auto frame = make(NdiModule, 17, 0);
+    frame.bytes = rt::aurora::generateSample(40, 8);
+    const auto last = rt::aurora::generateSample(2, 16);
+    frame.bytes.insert(frame.bytes.end(), last.begin(), last.end());
+    deliver(receiver, frame, 1, 100);
+    check(!receiver.snapshot(100).latest[0].frame, "partial legacy BX object was published");
+    deliver(receiver, frame, 0, 101, true);
+    const auto snapshot = receiver.snapshot(110);
+    check(snapshot.modules[0].consumed == 1 && snapshot.latest[0].frame &&
+              snapshot.latest[0].frame->bytes == frame.bytes && snapshot.ndi.tools.size() == 2 &&
+              snapshot.ndi.tools[1].frameNumber == 16,
+          "reassembled legacy BX object or tracking table changed");
+}
+
+void reassembledNdiStatusFollowsAcceptedSample() {
+    Receiver r(true, [] {
+        return std::uint64_t{150};
+    });
+    const rt::Bytes rawHeader{1, 0, 1, 2, 1, 2, 3, 'H', 'M', 2, 0, 0xa1, 2, 2, 1};
+    auto bx = rt::aurora::decodeBx(rt::aurora::generateSample(40, 80));
+    bx.tools.front().handle = 0xa1; // 句柄与工具在回复中的顺序刻意不同。
+    auto makePayload = [&](std::uint32_t id, const rt::Bytes &header) {
+        Frame f{NdiModule, id, 100 + id, header};
+        const auto body = rt::aurora::encodeBx(bx);
+        f.bytes.insert(f.bytes.end(), body.begin(), body.end());
+        return f;
+    };
+    const auto f = makePayload(8, rawHeader);
+    check(f.fragmentCount() == 2, "fixture must require two DATA datagrams");
+    deliver(r, f, 1, 100);
+    const auto feedback = r.poll(100);
+    check(feedback.size() == 1 && decodeNack(feedback[0].bytes.data(), feedback[0].size).indices ==
+                                      std::vector<std::uint16_t>{0},
+          "receiver must request the lost status-bearing fragment");
+    check(!r.latestNdiStatus() && !r.snapshot(100).latest[0].frame, "partial NDI status published");
+    auto badData = encodeData(f, 0, true);
+    badData.bytes[32] ^= 1; // 保留旧 CRC32，检验外层校验覆盖状态字节。
+    r.receive(badData.bytes.data(), badData.size, 101);
+    check(r.snapshot(101).invalidPackets == 1 && !r.latestNdiStatus(),
+          "corrupt DATA fragment supplied a status");
+    deliver(r, f, 0, 102, true);
+    const auto s = r.snapshot(102);
+    const std::array<std::uint8_t, 7> values{1, 0, 1, 2, 1, 2, 3};
+    check(s.modules[0].consumed == 1 && s.ndiStatus && s.ndiStatus->values == values &&
+              s.ndiBxOffset == rawHeader.size() && s.latest[0].frame->bytes == f.bytes &&
+              s.ndi.tools.size() == 40 && s.ndi.tools[0].handle == 0xa1 &&
+              s.ndiStatus->roles.at(s.ndi.tools[0].handle) == NdiToolRole::Cs &&
+              s.ndiStatus->roles.at(s.ndi.tools[1].handle) == NdiToolRole::Pfa &&
+              !s.ndiStatus->roles.count(s.ndi.tools[2].handle),
+          "reassembled status or handle association differs from the accepted pose");
+
+    auto old = makePayload(7, rt::Bytes(7, 0));
+    deliver(r, old, 1, 103);
+    deliver(r, old, 0, 104, true);
+    auto statusPacket = encodeStatus({11, 412, {9, 8, 7}});
+    r.receive(statusPacket.bytes.data(), statusPacket.size, 105);
+    auto corruptBx = makePayload(9, rt::Bytes(7, 0));
+    corruptBx.bytes.back() ^= 1; // 下一步重新编码 DATA 的 CRC32，只让内层 BX CRC16 失败。
+    deliver(r, corruptBx, 0, 106);
+    deliver(r, corruptBx, 1, 107);
+    auto stale = r.snapshot(107);
+    check(stale.latest[0].frame->frameId == 8 && stale.ndiStatus &&
+              stale.ndiStatus->values == values && stale.modules[0].consumed == 1 &&
+              stale.modules[0].businessErrors == 1 && stale.statusApplied == 1 &&
+              stale.status.payload == rt::Bytes{9, 8, 7},
+          "late, damaged or independent STATUS packet replaced the NDI sample");
+    auto legacy = makePayload(10, {});
+    deliver(r, legacy, 0, 108);
+    deliver(r, legacy, 1, 109);
+    check(r.snapshot(109).latest[0].frame->frameId == 10 && !r.latestNdiStatus() &&
+              r.latestNdiBxOffset() == 0 && r.latestNdi().tools.size() == 40,
+          "legacy sample inherited stale application status");
+}
+
 void recoveredReplayChunkKeepsCurrentFrame() {
     Receiver r(false);
     unsigned repairs = 0;
@@ -273,6 +350,8 @@ void testBoundedExpiryHistory() {
 
 int main() {
     try {
+        legacyBxObjectReassembled();
+        reassembledNdiStatusFollowsAcceptedSample();
         recoveredReplayChunkKeepsCurrentFrame();
         testOutOfOrderWindow(6);
         testOutOfOrderWindow(1);

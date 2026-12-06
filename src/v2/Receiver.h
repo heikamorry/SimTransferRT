@@ -1,5 +1,6 @@
 #pragma once
 #include "protocol/V2PacketCodec.h"
+#include "protocol/NdiFrameStatus.h"
 #include "sources/AuroraCodec.h"
 #include <array>
 #include <deque>
@@ -79,6 +80,8 @@ struct ReceiverSnapshot {
     std::array<ReceiveModuleStats, 2> modules{};
     std::array<ReceiveView, 2> latest{};
     rt::aurora::Reply ndi;
+    std::optional<NdiFrameStatus> ndiStatus;
+    std::size_t ndiBxOffset = 0; // 原始 BX 区间为 latest[0].frame->bytes 从该位置至帧末尾。
     Status status;
     bool hasStatus = false;
     std::uint64_t statusApplied = 0;
@@ -110,6 +113,12 @@ class Receiver {
 
     const rt::aurora::Reply &latestNdi() const {
         return report_.ndi;
+    }
+    const std::optional<NdiFrameStatus> &latestNdiStatus() const {
+        return report_.ndiStatus;
+    }
+    std::size_t latestNdiBxOffset() const {
+        return report_.ndiBxOffset;
     }
     std::shared_ptr<const Frame> latestEpFrame() const {
         return report_.latest[1].frame;

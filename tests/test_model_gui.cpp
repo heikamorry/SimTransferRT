@@ -1,5 +1,6 @@
 #include "model/Model.h"
 #include "model/PreviewPanel.h"
+#include "protocol/NdiFrameStatus.h"
 #include "protocol/V2PacketCodec.h"
 #include "ui/BxPreviewQueue.h"
 #include "ui/V2Window.h"
@@ -205,6 +206,39 @@ int main(int argc, char **argv) {
         auto viewport = panel->findChild<QOpenGLWidget *>("modelViewport");
         expect(viewport, "native OpenGL viewport");
         QTest::qWait(150);
+        if (localOnly) {
+            // 恢复默认分隔比例不能覆盖用户曾经拖动后保存的设置。
+            const auto initial = split->saveState();
+            const int initialWidth = panel->width();
+            auto *handle = split->handle(1);
+            const auto center = handle->rect().center();
+            QTest::mousePress(handle, Qt::LeftButton, Qt::NoModifier, center);
+            QTest::mouseMove(handle, center + QPoint(80, 0));
+            QTest::mouseRelease(handle, Qt::LeftButton, Qt::NoModifier, handle->rect().center());
+            auto saved = QSettings().value("models/splitter").toByteArray();
+            expect(!saved.isEmpty() && saved != initial, "native splitter drag was not saved");
+            const auto draggedWidth = panel->width();
+            {
+                rt::V2Window reopened;
+                reopened.resize(w.size());
+                reopened.show();
+                auto *otherPanel = reopened.findChild<PreviewPanel *>();
+                auto *pages = reopened.findChild<QTabWidget *>();
+                for (int i = 0; i < pages->count(); ++i)
+                    if (pages->widget(i)->isAncestorOf(otherPanel))
+                        pages->setCurrentIndex(i);
+                QTest::qWait(80);
+                expect(std::abs(otherPanel->width() - draggedWidth) <= 6 &&
+                           QSettings().value("models/splitter").toByteArray() == saved,
+                       "reopening the window failed to retain the custom splitter width");
+            }
+            auto *restore = w.findChild<QPushButton *>("v2RestorePreviewSplit");
+            expect(restore, "restore splitter action missing");
+            QTest::mouseClick(restore, Qt::LeftButton);
+            expect(std::abs(panel->width() - initialWidth) <= 2 &&
+                       !QSettings().contains("models/splitter"),
+                   "restoring the original 3D layout did not reset the saved split");
+        }
         auto state = panel->findChild<QLabel *>("modelStatus");
         auto info = panel->findChild<QLabel *>("modelInfo");
         auto until = [&](auto predicate, int ms = 30000) {
@@ -296,7 +330,14 @@ int main(int argc, char **argv) {
             liveTimer.stop();
             QTest::qWait(150);
             object.frameId = liveFrame.frameId + 1;
-            auto objectPacket = rt::v2::encodeData(object, 0);
+            // 线上携带角色和状态，预览仍应从第一条原始 BX 解出三点。
+            auto wireObject = object;
+            rt::v2::NdiFrameStatus status;
+            status.values[6] = 2;
+            status.roles[0x0A] = rt::v2::NdiToolRole::Pfa;
+            const auto prefix = rt::v2::encodeNdiStatusPrefix(status);
+            wireObject.bytes.insert(wireObject.bytes.begin(), prefix.begin(), prefix.end());
+            auto objectPacket = rt::v2::encodeData(wireObject, 0);
             QSignalSpy bxObject(panel, &PreviewPanel::bxObjectFinished);
             expect(tx.send(objectPacket.bytes.data(), objectPacket.size), "send BX object");
             until(

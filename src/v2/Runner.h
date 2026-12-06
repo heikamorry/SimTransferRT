@@ -40,6 +40,9 @@ class Session {
     // 停止期间仍可读取快照。只有采集和套接字工作线程都结束后，busy 才会变为假。
     RunResult snapshot() const;
     RunResult wait();
+    // 发布完整配置；采集线程在每次读取 BX 之前获取一份不可变快照。
+    // start 使用 Config::initialNdiStatus，之后的更改不会改写已采样或等待补发的帧。
+    void setNdiStatus(const NdiFrameStatus &);
     bool postStatus(const Bytes &fullSnapshot, std::uint64_t confirmedAtUs = 0);
 
   private:

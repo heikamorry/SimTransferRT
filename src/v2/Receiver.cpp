@@ -1,5 +1,6 @@
 #include "v2/Receiver.h"
 #include "protocol/Checksum.h"
+#include "protocol/PacketCodec.h"
 #include "sources/EpReplayChunk.h"
 #include <algorithm>
 #include <chrono>
@@ -49,18 +50,19 @@ void Receiver::complete(std::size_t module, Assembly &a, std::uint64_t now) {
     stats.ledger.crcSum += rt::crc32(a.frame.bytes);
     stats.ledger.stampSum += a.frame.timestampUs;
     rt::aurora::Reply ndi;
+    NdiStatusPrefix prefix;
     bool valid = true;
     try {
         if (module == 0 && decodeAurora_) {
-            // 常规采样只有一条 BX 回复，模型转换结果可能串接多条。单条解码失败时按序验证每条回复，
-            // 并将最后一条交给实时工具表。
-            try {
-                ndi = rt::aurora::decodeBx(a.frame.bytes);
-            } catch (const rt::ProtocolError &) {
+            // 仅对完整重组帧解析前缀。模型载荷可串接多条 BX，全部通过校验才发布最后一条。
+            prefix = decodeNdiStatusPrefix(a.frame.bytes);
+            const auto *bx = a.frame.bytes.data() + prefix.bxOffset;
+            const auto size = a.frame.bytes.size() - prefix.bxOffset;
+            if (size >= 4 && readLe16(bx + 2) + 8u == size) {
+                ndi = rt::aurora::decodeBx(bx, size);
+            } else {
                 rt::aurora::BxScanStats sequence;
-                rt::aurora::scanBxSequence(a.frame.bytes.data(), a.frame.bytes.size(),
-                                           std::function<void(const rt::aurora::BxPosition &)>(),
-                                           sequence, &ndi);
+                rt::aurora::scanBxSequence(bx, size, {}, sequence, &ndi);
             }
         }
     } catch (const std::exception &) {
@@ -89,8 +91,11 @@ void Receiver::complete(std::size_t module, Assembly &a, std::uint64_t now) {
     last.frame = std::make_shared<const Frame>(std::move(a.frame));
     last.hostCompletedUs = completed;
     last.stale = false;
-    if (module == 0 && decodeAurora_)
+    if (module == 0 && decodeAurora_) {
         report_.ndi = std::move(ndi);
+        report_.ndiStatus = std::move(prefix.status);
+        report_.ndiBxOffset = prefix.bxOffset;
+    }
     ++stats.consumed;
     auto &times = state_[module].consumedTimes;
     times.emplace_back(last.frame->frameId, last.frame->timestampUs);

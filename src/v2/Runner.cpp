@@ -314,6 +314,7 @@ struct Session::Impl {
     const std::atomic<bool> &stopRequested = producerStop.flag();
     std::atomic<bool> abortRequested{false};
     std::atomic<bool> active{false};
+    std::shared_ptr<const Bytes> ndiStatusPrefix; // 仅用 C++17 shared_ptr 的原子 load/store 访问。
     mutable std::mutex mutex;
     std::shared_ptr<const State> state = std::make_shared<const State>();
     std::mutex statusMutex;
@@ -397,8 +398,10 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
             for (std::size_t j = 0; j < ep.size(); ++j)
                 ep[j] = simulatedEpByte(j);
         }
-        const std::size_t payload = timed ? timed->maxPayloadBytes :
+        std::size_t payload = timed ? timed->maxPayloadBytes :
             (file.empty() ? (id == 1 ? 11 + 42 * c.ndiTools : ep.size()) : replay.size());
+        if (id == NdiModule && c.ndiStatusEnabled)
+            payload = ndiPayloadBytes(payload, c.initialNdiStatus);
         stats.payloadBytes = payload;
         const auto check = preflight(c, id == 1 ? payload : ndiBytes, id == 2 ? payload : epBytes,
                                      observedRate.load());
@@ -518,6 +521,9 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                 frame.bytes = timed->readDue(sampled);
             std::uint64_t observedCounter = 0;
             if (id == 1) {
+                const auto prefix = c.ndiStatusEnabled
+                    ? std::atomic_load_explicit(&ndiStatusPrefix, std::memory_order_acquire)
+                    : nullptr;
                 auto observation = ndi->read(rt::monotonicUs, stopRequested);
                 frame.bytes = std::move(observation.bytes);
                 if (observation.newSourceFrame)
@@ -561,6 +567,8 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                 }
                 // 在采集线程用本次 BX 实长核对容量预算，
                 // 使超出预算的设备回复在交给共享发送器之前就被发现，避免干扰 EP 和状态流。
+                if (prefix)
+                    frame.bytes.insert(frame.bytes.begin(), prefix->begin(), prefix->end());
                 stats.payloadBytes = frame.bytes.size();
                 const auto currentBudget =
                     preflight(c, frame.bytes.size(), epBytes, observedRate.load());
@@ -671,6 +679,8 @@ void Session::Impl::execute(Config c) {
             return error ? std::size_t(0) : static_cast<std::size_t>(size);
         };
         std::size_t knownNdiBytes = fileBytes(c.ndiReplayFile);
+        if (c.ndiEnabled && c.ndiStatusEnabled && knownNdiBytes)
+            knownNdiBytes = ndiPayloadBytes(knownNdiBytes, c.initialNdiStatus);
         std::size_t knownEpBytes = epReplayPayloadBytes(c, fileBytes(c.epReplayFile));
         local.capacity = preflight(c, knownNdiBytes, knownEpBytes, local.link.mbps);
         if (!local.capacity.feasible && !c.allowOversubscribed)
@@ -1064,6 +1074,8 @@ void Session::start(const Config &config) {
     if (p_->worker.joinable())
         p_->worker.join();
     validateConfig(config);
+    if (config.ndiEnabled && config.ndiStatusEnabled)
+        setNdiStatus(config.initialNdiStatus);
     auto c = config;
     if (c.runId.empty())
         c.runId = "v2-" + std::to_string(rt::monotonicUs());
@@ -1094,6 +1106,11 @@ void Session::start(const Config &config) {
         p_->active = false;
         throw;
     }
+}
+
+void Session::setNdiStatus(const NdiFrameStatus &status) {
+    auto prefix = std::make_shared<const Bytes>(encodeNdiStatusPrefix(status));
+    std::atomic_store_explicit(&p_->ndiStatusPrefix, std::move(prefix), std::memory_order_release);
 }
 
 void Session::finish() noexcept {

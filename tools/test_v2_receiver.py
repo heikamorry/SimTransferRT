@@ -1,7 +1,7 @@
 import unittest
 import struct
 from v2_protocol import *
-from v2_receiver import Receiver,crc16,decode_bx
+from v2_receiver import Receiver,crc16,decode_bx,decode_ndi_payload
 from v2_acceptance import build_acceptance
 
 def sample_bx():
@@ -10,6 +10,42 @@ def sample_bx():
 
 class V2ReceiverTests(unittest.TestCase):
     def receiver(self):return Receiver(verify_bx=False)
+    def test_ndi_status_and_handle_binding_after_reassembly(self):
+        # 末条 BX 有 Valid/Missing/Disabled 三种记录；本例只给句柄 2 与 3 关联角色。
+        codes = bytes([1, 0, 1, 2, 1, 2, 3])
+        bx = sample_bx()
+        payload = codes + b'HM\x02\x00\x03\x01\x02\x02' + bx*26
+        receiver = Receiver()
+        for i in range((len(payload)-1)//STEP, 0, -1):
+            receiver.receive(encode_data(1, 1, 100, payload, i), 100)
+        self.assertIsNone(receiver.latest[1])
+        receiver.receive(encode_data(1, 1, 100, payload, 0, True), 101)
+        business = receiver.latest[1]['business']
+        self.assertEqual(list(business['frame_status'].values()), list(codes))
+        self.assertEqual([x.get('catheter_role') for x in business['tools']], [None, 'CS', 'PFA'])
+        self.assertNotIn('position_mm', business['tools'][1])
+        self.assertEqual(decode_ndi_payload(codes+bx)['tools'], decode_bx(bx)['tools'])
+        receiver.receive(encode_data(1, 2, 101, bx, 0), 102)
+        self.assertIsNone(receiver.latest[1]['business']['frame_status'])
+        self.assertNotIn('catheter_role', receiver.latest[1]['business']['tools'][1])
+
+    def test_malformed_ndi_status_never_replaces_latest(self):
+        bx = sample_bx()
+        r = Receiver()
+        r.receive(encode_data(1, 0, 0, bytes(7)+bx, 0), 0)
+        malformed = [bytes(6), bytes(7), bytes(7)+bx[:-1], bytes(7)+bx+b'x',
+                     bytes(7)+b'HM\x00\x00'+bx, bytes(7)+b'HM\x02',
+                     bytes(7)+b'HM\x02\x00\x01\x02\x01\x01'+bx,
+                     bytes(7)+b'HM\x01\x00\x01\x03'+bx, bytes(7)+b'HM\x01\x01'+bx]
+        for i, invalid in enumerate((2, 2, 2, 3, 3, 3, 4)):
+            s = bytearray(7)
+            s[i] = invalid
+            malformed.append(bytes(s)+bx)
+        for i, body in enumerate(malformed, 1):
+            r.receive(encode_data(1, i, i, body, 0), i)
+        self.assertEqual(r.stats[1]['business_errors'], len(malformed))
+        self.assertEqual(r.latest[1]['frame_id'], 0)
+
     def test_crc16_independent_vectors(self):
         self.assertEqual(crc16(b''), 0)
         self.assertEqual(crc16(b'123456789'), 0xbb3d)

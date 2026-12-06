@@ -122,7 +122,9 @@ def summarize(case, arm, result, expected_sha, receiver_sha):
                                               'requested_fragments', 'completion')})
         metrics['unaccounted_built_frames'] = (tx['built'] - rx['completed'] if joint.get('paired')
                                               and 'built' in tx and 'completed' in rx else None)
-        payload = 11 + 42 * tools if m == '1' else size
+        # 旧版基线没有随帧状态配置，比较工具未设置任何句柄绑定。
+        prefix_size = 7 if s.get('config', {}).get('ndi_frame_status_enabled') else 0
+        payload = prefix_size + 11 + 42 * tools if m == '1' else size
         if tx.get('payload_bytes') != payload:
             reasons.append(f'模块 {m} 载荷字节不符')
         metrics['fragments_per_frame'] = (payload + 1435) // 1436

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/Types.h"
+#include "protocol/NdiFrameStatus.h"
 #include <string>
 
 namespace rt::v2 {
@@ -32,6 +33,8 @@ struct Config {
     std::uint32_t epBytes = 204800;     //电生理帧长
     std::uint32_t ndiTools = 4;         //NDI工具数
     bool ndiEnabled = true;             //是否启用NDI
+    bool ndiStatusEnabled = true;       // 关闭时保持旧接收端需要的裸 BX 线格式。
+    NdiFrameStatus initialNdiStatus;    // 首帧使用的配置，运行时可通过 Session 替换。
     bool epEnabled = true;              //是否启用电生理
     unsigned ndiHz = 60;                //NDI传输帧率
     unsigned epHz = 50;                 //电生理传输帧率

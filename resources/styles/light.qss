@@ -103,12 +103,12 @@ QPushButton#primary:disabled, QPushButton#v2Start:disabled, QPushButton#v2Receiv
     background: #8FB6C2;
     border-color: #8FB6C2;
 }
-QPushButton#ghost, QPushButton#ghostButton {
+QPushButton#ghost, QPushButton#ghostButton, QPushButton#v2RestorePreviewSplit {
     background: transparent;
     border-color: transparent;
     color: #2C6478;
 }
-QPushButton#ghost:hover, QPushButton#ghostButton:hover {
+QPushButton#ghost:hover, QPushButton#ghostButton:hover, QPushButton#v2RestorePreviewSplit:hover {
     background: rgba(214, 235, 242, 0.85);
     border-color: rgba(150, 198, 214, 0.7);
 }

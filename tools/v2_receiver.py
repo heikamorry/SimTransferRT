@@ -75,6 +75,51 @@ def decode_bx(data):
         raise ProtocolError('Aurora record count/length')
     return {'tools':tools, 'system_status':struct.unpack_from('<H',data,offset)[0]}
 
+# 附件 1 是整帧快照。仅显式绑定的句柄获得导管角色，BX 的有效性与端口状态单独保留。
+NDI_STATUS_FIELDS = ('pfa_connected', 'pfa_catheter_connected', 'cs_catheter_connected',
+                     'cs_sheath', 'pfa_sheath', 'ball_contact', 'ablation')
+_STATUS_MAX = (1, 1, 1, 2, 2, 2, 3)
+
+def decode_ndi_payload(payload):
+    data = memoryview(payload)
+    magic = b'\xc4\xa5'
+    offset, status, roles = 0, None, {}
+    if data[:2] != magic:
+        codes = data[:7]
+        if len(codes) != 7 or any(value > maximum for value, maximum in zip(codes, _STATUS_MAX)):
+            raise ProtocolError('NDI status snapshot')
+        status = dict(zip(NDI_STATUS_FIELDS, codes))
+        offset = 7
+        if data[offset:offset+2] == b'HM':
+            if len(data) < offset + 4:
+                raise ProtocolError('NDI truncated handle map')
+            count, = struct.unpack_from('<H', data, offset+2)
+            offset += 4
+            if not 1 <= count <= 256 or offset + 2*count > len(data):
+                raise ProtocolError('NDI handle map length')
+            for _ in range(count):
+                handle, role = data[offset:offset+2]
+                if handle in roles or role not in (1, 2):
+                    raise ProtocolError('NDI duplicate handle or invalid catheter role')
+                roles[handle] = 'PFA' if role == 1 else 'CS'
+                offset += 2
+    # 模型对象可串接若干条 BX。逐条校验后，实时工具表取最后一条。
+    last = None
+    while offset < len(data):
+        if len(data)-offset < 8 or data[offset:offset+2] != magic:
+            raise ProtocolError('NDI expected BX')
+        length, = struct.unpack_from('<H', data, offset+2)
+        end = offset + 8 + length
+        last = decode_bx(data[offset:end])
+        offset = end
+    if last is None:
+        raise ProtocolError('NDI missing BX')
+    last['frame_status'] = status
+    for tool in last['tools']:
+        if tool['handle'] in roles:
+            tool['catheter_role'] = roles[tool['handle']]
+    return last
+
 class Distribution:
     def __init__(self):
         self.count = self.total = self.maximum = 0
@@ -202,7 +247,7 @@ class Receiver:
             self.ranges[m].add(fid)
             valid=True; business=None
             try:
-                if m==1 and self.verify_bx: business=decode_bx(a.data)
+                if m==1 and self.verify_bx: business=decode_ndi_payload(a.data)
             except ProtocolError:
                 valid=False; s['business_errors'] += 1
             completed=max(now,self.clock()) if self.clock else now

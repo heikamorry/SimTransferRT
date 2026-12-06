@@ -382,6 +382,7 @@ std::string report(const State &s) {
       << ",\"ep_hz\":" << s.config.epHz
       << ",\"ep_replay_sample_rate_hz\":" << s.config.epReplaySampleRateHz
       << ",\"ndi_enabled\":" << (s.config.ndiEnabled ? "true" : "false")
+      << ",\"ndi_frame_status_enabled\":" << (s.config.ndiStatusEnabled ? "true" : "false")
       << ",\"ep_enabled\":" << (s.config.epEnabled ? "true" : "false")
       << ",\"duration_us\":" << s.config.durationUs << ",\"frame_limit\":" << s.config.frameLimit
       << ",\"status_interval_us\":" << s.config.statusIntervalUs

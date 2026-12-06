@@ -9,15 +9,21 @@
 #include "sources/EpReplayChunk.h"
 #include "support/V2CliOptions.h"
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QDir>
 #include <QFile>
 #include <QIcon>
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QPixmap>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QScreen>
 #include <QSettings>
 #include <QSpinBox>
 #include <QStandardPaths>
@@ -60,7 +66,8 @@ void rejects(std::initializer_list<const char *> args) {
 
 template <class T> T *child(rt::V2Window &w, const char *name) {
     auto *p = w.findChild<T *>(name);
-    require(p, "UI control missing");
+    if (!p)
+        throw std::runtime_error(std::string("UI control missing: ") + name);
     return p;
 }
 
@@ -77,6 +84,9 @@ bool until(const std::function<bool()> &condition, int timeout = 5000) {
 }
 
 void cli() {
+    require(parse({}).config.ndiStatusEnabled &&
+                !parse({"--legacy-ndi-bx"}).config.ndiStatusEnabled,
+            "NDI status default or legacy override is incorrect");
     require(parse({"--protocol", "v2"}).config.linkMbps == 1000,
             "CLI default must be 1G independent of GUI settings");
     for (const auto &p : std::vector<std::pair<const char *, unsigned>>{
@@ -165,6 +175,226 @@ void settingsAndLocking() {
     }
 }
 
+void liveNdiStatus() {
+    QSettings().clear();
+    QTemporaryDir reports;
+    rt::V2WindowRunOptions options;
+    options.archiveDirectory = reports.path();
+    rt::V2Window w(nullptr, options);
+    w.show();
+    const QSize startupSize = w.size();
+    auto *panelTabs = child<QTabWidget>(w, "v2NdiStatusTabs");
+    QTabWidget *pages = nullptr;
+    for (auto *tabs : w.findChildren<QTabWidget *>())
+        if (tabs->isAncestorOf(panelTabs)) {
+            pages = tabs;
+            break;
+        }
+    require(pages && pages != panelTabs, "main tabs not found");
+    auto *mode = child<QCheckBox>(w, "v2NdiStatusEnabled");
+    auto *handle = child<QComboBox>(w, "v2NdiHandle");
+    auto *role = child<QComboBox>(w, "v2NdiToolRole");
+    const int values[] = {1, 1, 1, 2, 1, 2, 2};
+    for (int i = 0; i < 7; ++i) {
+        auto *combo = child<QComboBox>(w, qPrintable(QStringLiteral("v2NdiStatus%1").arg(i)));
+        bool hasBuddy = false;
+        for (const auto *label : w.findChildren<QLabel *>())
+            hasBuddy |= label->buddy() == combo;
+        require(hasBuddy && !combo->isEditable(), "NDI status label/enum input missing");
+        combo->setCurrentIndex(combo->findData(values[i]));
+    }
+    auto assign = [&](int h, int r) {
+        handle->setCurrentIndex(handle->findData(h));
+        role->setCurrentIndex(role->findData(r));
+    };
+    assign(1, 2);
+    assign(3, 1);
+    const auto evidence = qEnvironmentVariable("SIM_NDI_SCREENSHOTS");
+    QJsonObject measurements;
+    auto capture = [&](const char *file) {
+        if (!evidence.isEmpty()) {
+            QApplication::processEvents();
+            require(w.grab().save(QDir(evidence).filePath(file)), "could not save native window");
+#ifdef SIM_MODEL_PREVIEW
+            if (pages->currentIndex() == 1) {
+                const auto size = [](QSize s) { return QJsonArray{s.width(), s.height()}; };
+                const auto *panel = w.findChild<rt::model::PreviewPanel *>();
+                const auto *viewport = child<QWidget>(w, "modelViewport");
+                const auto origin = [&](const QWidget *v) {
+                    const auto pt = v->mapTo(&w, QPoint());
+                    return QJsonArray{pt.x(), pt.y()};
+                };
+                measurements[file] = QJsonObject{{"window", size(w.size())},
+                    {"panel", size(panel->size())}, {"viewport", size(viewport->size())},
+                    {"panel_origin", origin(panel)}, {"viewport_origin", origin(viewport)},
+                    {"available_screen", size(w.screen()->availableGeometry().size())}};
+            }
+#endif
+        }
+    };
+    auto checkCompactScroll = [&](const char *name, const char *file) {
+        auto *bar = child<QScrollArea>(w, name)->verticalScrollBar();
+        QKeyEvent pageDown(QEvent::KeyPress, Qt::Key_PageDown, Qt::NoModifier);
+        QApplication::sendEvent(bar, &pageDown);
+        require(bar->maximum() > 0 && bar->value() > 0, "short window cannot reach lower controls");
+        capture(file);
+        bar->setValue(0);
+    };
+    test::UdpSocket reserve(0, 1);
+    const auto port = reserve.localPort();
+    reserve.close();
+    child<QSpinBox>(w, "v2ReceiverPort")->setValue(port);
+    child<QSpinBox>(w, "v2TargetPort")->setValue(port);
+    child<QSpinBox>(w, "v2CommandPort")->setValue(0);
+    child<QSpinBox>(w, "v2EpBytes")->setValue(512);
+    if (!evidence.isEmpty()) {
+        pages->setCurrentIndex(1);
+        capture("receiver-default-empty.png");
+        w.resize(1350, 900);
+        capture("receiver-1350-empty.png");
+        w.showMaximized();
+        capture("receiver-max-empty.png");
+#ifdef SIM_MODEL_PREVIEW
+        const auto mesh = qEnvironmentVariable("SIM_NDI_REFERENCE_MESH");
+        if (!mesh.isEmpty()) {
+            auto *preview = w.findChild<rt::model::PreviewPanel *>();
+            bool finished = false, success = false;
+            auto loaded = QObject::connect(preview, &rt::model::PreviewPanel::fileTaskFinished,
+                &w, [&](bool ok) { success = ok; finished = true; });
+            preview->openFile(mesh);
+            require(until([&] { return finished; }) && success, "could not measure the reference surface");
+            QObject::disconnect(loaded);
+            capture("receiver-max-mesh.png");
+            w.showNormal();
+            w.resize(1350, 900);
+            capture("receiver-1350-mesh.png");
+        }
+#endif
+        w.showNormal();
+        pages->setCurrentIndex(0);
+        w.resize(1350, 900);
+        capture("sender-status.png");
+        panelTabs->setCurrentIndex(1);
+        capture("sender-bindings.png");
+        panelTabs->setCurrentIndex(0);
+        w.resize(1100, 760);
+        capture("sender-compact.png");
+        for (int i = 1; i < 7; ++i) {
+            auto field = [&](int j) {
+                return child<QComboBox>(w, qPrintable(QStringLiteral("v2NdiStatus%1").arg(j)))->geometry();
+            };
+            require(!field(i).intersects(field(i-1)), "status choices overlap in a compact window");
+        }
+        checkCompactScroll("v2SendScroll", "sender-compact-scrolled.png");
+        w.resize(1350, 900);
+    }
+#ifdef SIM_MODEL_PREVIEW
+    // Compare at the desktop reference size even on Qt's 800-pixel virtual screen.
+    w.resize(1350, 900);
+    pages->setCurrentIndex(1);
+    QApplication::processEvents();
+    auto *modelPanel = w.findChild<rt::model::PreviewPanel *>();
+    const QSize panelBeforeData = modelPanel->size();
+    pages->setCurrentIndex(0);
+#endif
+    auto *receive = child<QPushButton>(w, "v2Receive");
+    receive->click();
+    require(until([&] {
+        return w.reportForExport()["receiver"].toObject()["receiver_port"].toInt() == port;
+    }), "status loopback receiver did not start");
+    auto *start = child<QPushButton>(w, "v2Start");
+    auto *stop = child<QPushButton>(w, "v2Stop");
+    auto *grid = child<QTableWidget>(w, "v2NdiToolsTable");
+    auto shown = [&](int row, int col, const QString &expected) {
+        return grid->item(row, col) && grid->item(row, col)->text().contains(expected);
+    };
+    auto stopSender = [&] {
+        stop->click();
+        require(until([&] { return start->isEnabled(); }), "status sender did not stop");
+    };
+    start->click();
+    require(until([&] {
+        return shown(0, 7, "CS") && shown(2, 7, "PFA") &&
+               shown(0, 9, QStringLiteral("出鞘")) && shown(2, 9, QStringLiteral("入鞘")) &&
+               shown(0, 16, QStringLiteral("消融中"));
+    }), "failed to display the transmitted status and handle-specific sheath states");
+    auto *ablation = child<QComboBox>(w, "v2NdiStatus6");
+    require(!mode->isEnabled() && ablation->isEnabled(), "live status controls locked incorrectly");
+    // Real keyboard input changes the enum during acquisition.
+    ablation->setFocus();
+    QKeyEvent end(QEvent::KeyPress, Qt::Key_End, Qt::NoModifier);
+    QApplication::sendEvent(ablation, &end);
+    assign(1, 0);
+    assign(2, 1);
+    pages->setCurrentIndex(1);
+    require(until([&] {
+        return shown(0, 16, QStringLiteral("消融完成")) && !shown(0, 7, "CS") &&
+               shown(1, 7, "PFA") && shown(2, 7, "PFA");
+    }), "live edits did not reach the subsequent NDI frames");
+    auto *columns = child<QComboBox>(w, "v2NdiColumns");
+    require(columns->currentIndex() == 2 && !grid->isColumnHidden(16),
+            "scrolling the default view must reach all NDI fields");
+    auto *slider = grid->horizontalScrollBar();
+#ifdef SIM_MODEL_PREVIEW
+    const auto *scene = w.findChild<QWidget *>("modelViewport");
+    const auto platform = QGuiApplication::platformName();
+    require(scene || platform == "offscreen" || platform == "minimal",
+            "native 3D viewport is missing");
+    const QSize sceneBeforeScroll = scene ? scene->size() : QSize{};
+    const QSize panelBeforeScroll = modelPanel->size();
+    if (std::abs(modelPanel->height() - panelBeforeData.height()) > 2 ||
+        std::abs(modelPanel->width() - panelBeforeData.width()) > 2)
+        throw std::runtime_error(QStringLiteral("3D panel changed from %1x%2 to %3x%4 in a %5x%6 window")
+            .arg(panelBeforeData.width()).arg(panelBeforeData.height()).arg(modelPanel->width())
+            .arg(modelPanel->height()).arg(w.width()).arg(w.height()).toStdString());
+#endif
+    QKeyEvent rightmost(QEvent::KeyPress, Qt::Key_End, Qt::NoModifier);
+    QApplication::sendEvent(slider, &rightmost);
+    require(slider->value() == slider->maximum() &&
+                grid->columnViewportPosition(16) + grid->columnWidth(16) <= grid->viewport()->width() + 1,
+            "the complete final NDI status column must be reachable by horizontal scrolling");
+#ifdef SIM_MODEL_PREVIEW
+    require(modelPanel->size() == panelBeforeScroll &&
+                (!scene || scene->size() == sceneBeforeScroll),
+            "scrolling the NDI table resized the 3D viewport");
+#endif
+    capture("receiver-last-columns.png");
+    slider->setValue(0);
+    capture("receiver-live.png");
+#ifdef SIM_MODEL_PREVIEW
+    auto *pageScroll = child<QScrollArea>(w, "v2ReceiveScroll")->verticalScrollBar();
+    child<QPushButton>(w, "v2ShowWave")->click();
+    require(until([&] { return pageScroll->value() > 0; }), "EP waveform is not reachable");
+    capture("receiver-waveform.png");
+    child<QPushButton>(w, "v2ShowTracking")->click();
+    require(until([&] { return !pageScroll->value(); }), "cannot return to the 3D tracking workspace");
+#endif
+    if (!evidence.isEmpty()) {
+        w.resize(startupSize);
+        capture("receiver-default-live.png");
+        columns->setCurrentIndex(1);
+        capture("receiver-fields.png");
+        w.resize(1100, 760);
+        capture("receiver-compact.png");
+        checkCompactScroll("v2ReceiveScroll", "receiver-compact-scrolled.png");
+        QFile output(QDir(evidence).filePath("layout.json"));
+        require(output.open(QIODevice::WriteOnly) &&
+                    output.write(QJsonDocument(measurements).toJson()) > 0, "cannot save layout measurements");
+    }
+    stopSender();
+    pages->setCurrentIndex(0);
+    mode->setChecked(false);
+    start->click();
+    require(until([&] {
+        return shown(0, 2, ",") && !shown(1, 7, "PFA") &&
+               child<QLabel>(w, "v2NdiStatusSummary")->text().contains(QStringLiteral("原始 BX"));
+    }), "legacy payload reused a previous frame's application status");
+    stopSender();
+    receive->click();
+    require(until([&] { return child<QSpinBox>(w, "v2ReceiverPort")->isEnabled(); }),
+            "status loopback receiver did not stop");
+}
+
 void presentation() {
     rt::V2Window w;
     require(w.reportForExport()["receiver"].toObject().isEmpty(),
@@ -204,6 +434,11 @@ void presentation() {
     auto *tools = child<QTableWidget>(w, "v2NdiToolsTable");
     require(tools->rowCount() == 1 && tools->item(0, 2)->text().contains("10"),
             "valid position not shown");
+    require(tools->editTriggers() == QAbstractItemView::NoEditTriggers,
+            "receiver data can be edited via a mouse or keyboard trigger");
+    for (int col = 0; col < tools->columnCount(); ++col)
+        require(tools->item(0, col) && !(tools->item(0, col)->flags() & Qt::ItemIsEditable),
+                "a receiver data cell advertises edit support");
     auto missing = tool;
     missing["state"] = "missing";
     ndi["tools"] = QJsonArray{missing};
@@ -642,6 +877,14 @@ int main(int argc, char **argv) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
     try {
+        if (app.arguments().contains("--ndi-status-only")) {
+            QFile style(":/styles/light.qss");
+            require(style.open(QIODevice::ReadOnly), "production stylesheet unavailable");
+            app.setStyleSheet(QString::fromUtf8(style.readAll()));
+            liveNdiStatus();
+            std::cout << "NDI status live loopback passed\n";
+            return 0;
+        }
         presentation();
         waveformFloatReplay();
         timedWaveNavigation();
@@ -654,6 +897,7 @@ int main(int argc, char **argv) {
         iconIdentity();
         cli();
         settingsAndLocking();
+        liveNdiStatus();
         liveLifecycle();
         std::cout << "V2 icon identity, CLI, profile persistence, stop locking, consumer "
                      "presentation and live lifecycle passed\n";

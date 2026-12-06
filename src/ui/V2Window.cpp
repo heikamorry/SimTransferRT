@@ -4,6 +4,7 @@
 #include "ui/BxPreviewQueue.h"
 #endif
 #include "ui/MedicalBackdrop.h"
+#include "ui/NdiStatusPanel.h"
 #include "ui/WaveView.h"
 #include "v2/Runner.h"
 #include "v2/Receiver.h"
@@ -22,6 +23,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -33,10 +35,14 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStandardPaths>
+#include <QStyle>
 #include <QSplitter>
 #include <QTableWidget>
 #include <QTabWidget>
@@ -92,6 +98,21 @@ QString text(const QJsonValue &v) {
             .toJson(QJsonDocument::Compact));
 }
 
+QString bxComponents(const QJsonValue &v) {
+    // 显示保留七位有效数字，避免二进制浮点的长十进制尾数挤占工具表。
+    // 接收与导出继续使用未经显示格式化的数值。
+    if (!v.isArray())
+        return text(v);
+    QString result;
+    result.reserve(48);
+    for (const auto component : v.toArray()) {
+        if (!result.isEmpty())
+            result += QStringLiteral(", ");
+        result += QString::number(component.toDouble(), 'g', 7);
+    }
+    return result;
+}
+
 QLineEdit *line(const QString &value, const char *name) {
     auto *v = new QLineEdit(value);
     v->setObjectName(name);
@@ -133,8 +154,11 @@ void cell(QTableWidget *t, int r, int c, const QString &s) {
     if (auto *item = t->item(r, c)) {
         if (item->text() != s)
             item->setText(s);
-    } else
-        t->setItem(r, c, new QTableWidgetItem(s));
+    } else {
+        item = new QTableWidgetItem(s);
+        item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+        t->setItem(r, c, item);
+    }
 }
 
 // 接收线程将协议统计和视图资料交给 GUI。会话代号用于在重启接收后识别已经过期的界面消息。
@@ -167,6 +191,32 @@ class WidgetFramesReady final : public QEvent {
 
 using GuiReceiverSocket = AsioReceiverSocket;
 
+// 上半页保留原先接收工作区的全部可用高度。下方的示波器可滚动到达，
+// 窗口放大时新增的空间仍归工作区中的三维模型。
+class ReceiveScrollArea final : public QScrollArea {
+  public:
+    void retainTrackingWorkspace(QWidget *workspace) {
+        tracking_ = workspace;
+        updateTrackingHeight();
+    }
+
+  protected:
+    void resizeEvent(QResizeEvent *event) override {
+        QScrollArea::resizeEvent(event);
+        updateTrackingHeight();
+    }
+
+  private:
+    void updateTrackingHeight() {
+        // 有数据后的多行摘要会改变 Qt 的 heightForWidth/sizeHint。
+        // 此区域的高度始终取实际可见页，不能由数据文本或当前工具数反推。
+        const int pageHeight = viewport()->height();
+        if (tracking_ && pageHeight > 0)
+            tracking_->setFixedHeight(pageHeight);
+    }
+    QWidget *tracking_ = nullptr;
+};
+
 inline v2::Session::TransportFactory guiTransportFactory() {
     // 界面收发固定使用 Boost.Asio。本工厂负责构造发送后端，V2 界面不需要 Qt 网络套接字。
     return [] {
@@ -180,7 +230,8 @@ QString routeKey(const v2::Config &c) {
 }
 
 // 将工具状态、毫米坐标、四元数和设备帧号整理为 GUI 模型，保留缺失、禁用及端口状态异常之间的区别。
-QJsonObject ndiDisplay(const aurora::Reply &reply) {
+QJsonObject ndiDisplay(const aurora::Reply &reply,
+                       const std::optional<v2::NdiFrameStatus> &status) {
     QJsonArray rows;
     for (const auto &tool : reply.tools) {
         QString state = QStringLiteral("disabled");
@@ -194,15 +245,46 @@ QJsonObject ndiDisplay(const aurora::Reply &reply) {
             position.append(value);
         for (auto value : tool.quaternion)
             quaternion.append(value);
-        rows.append(QJsonObject{{"handle", tool.handle},
-                                {"state", state},
-                                {"position", position},
-                                {"quaternion", quaternion},
-                                {"quality", tool.quality},
-                                {"port_status", static_cast<qint64>(tool.portStatus)},
-                                {"source_frame", static_cast<qint64>(tool.frameNumber)}});
+        QJsonObject row{{"handle", tool.handle},
+                        {"state", state},
+                        {"position", position},
+                        {"quaternion", quaternion},
+                        {"quality", tool.quality},
+                        {"port_status", static_cast<qint64>(tool.portStatus)},
+                        {"source_frame", static_cast<qint64>(tool.frameNumber)}};
+        if (status) {
+            const auto it = status->roles.find(tool.handle);
+            if (it != status->roles.end())
+                row["role"] = int(it->second);
+        }
+        rows.append(row);
     }
-    return {{"tools", rows}};
+    QJsonObject view{{"tools", rows}};
+    if (status) {
+        QJsonArray values;
+        for (const auto code : status->values)
+            values.append(code);
+        view["status_values"] = values;
+    }
+    return view;
+}
+
+// 七项状态属于同一采样帧。导管列根据明确关联的角色分别取其中两项。
+QString statusValue(std::size_t i, int code) {
+    static const auto labels = [] {
+        std::array<std::array<QString, 4>, v2::NdiStatusFields.size()> result{};
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const auto &choices = v2::NdiStatusFields[i].choices;
+            for (std::size_t j = 0; j < choices.size() && choices[j]; ++j)
+                result[i][j] = QStringLiteral("%1 · %2")
+                                   .arg(j, 2, 16, QChar('0'))
+                                   .arg(QString::fromUtf8(choices[j]));
+        }
+        return result;
+    }();
+    if (code < 0 || code >= int(labels[i].size()) || labels[i][code].isEmpty())
+        return QStringLiteral("未知值");
+    return labels[i][code];
 }
 
 QJsonObject displayReport(const ReceiverUpdate &update, QJsonObject view) {
@@ -263,6 +345,7 @@ struct V2Window::Impl {
     v2::Session session{guiTransportFactory()};
     QComboBox *profile = nullptr;
     QWidget *configBox = nullptr;
+    ui::NdiStatusPanel *ndiStatusPanel = nullptr;
     QLineEdit *target = nullptr;
     QLineEdit *bind = nullptr;
     QLineEdit *ndiFile = nullptr;
@@ -295,6 +378,8 @@ struct V2Window::Impl {
     QTableWidget *senderStats = nullptr;
     QTableWidget *acceptance = nullptr;
     QTableWidget *toolsTable = nullptr;
+    QLabel *ndiStatusSummary = nullptr;
+    std::array<QString, v2::NdiStatusFields.size()> sharedNdiLabels;
     ui::WaveView *wave = nullptr;
     QSpinBox *epSampleRate = nullptr;
     int rawSampleRate = 2000;
@@ -378,35 +463,61 @@ V2Window::V2Window(QWidget *parent, V2WindowRunOptions options)
     p_->options = options;
     setWindowTitle(QStringLiteral("SimTransfer RT · V2 多模块传输"));
     setWindowIcon(ui::appIcon());
-    resize(1350, 900);
-    setMinimumSize(1020, 720);
+    QSize initialSize(1480, 960);
+    QSize minimumSize(1020, 720);
+    if (const auto *display = screen()) {
+        // availableGeometry 已去除任务栏，再给原生标题栏和可拖动的窗口边缘留空间。
+        const int title = std::max(28, style()->pixelMetric(QStyle::PM_TitleBarHeight, nullptr, this));
+        const QSize room = (display->availableGeometry().size() - QSize(16, title + 16)).expandedTo(QSize(1, 1));
+        initialSize = initialSize.boundedTo(room);
+        minimumSize = minimumSize.boundedTo(room);
+    }
+    setMinimumSize(minimumSize);
+    resize(initialSize);
     auto *root = new ui::MedicalBackdrop;
     setCentralWidget(root);
-    auto *layout = new QVBoxLayout(root);
-    layout->setContentsMargins(18, 14, 18, 14);
-    layout->setSpacing(10);
-    layout->addWidget(createHeader());
+    auto *layout = new QGridLayout(root);
+    constexpr int rightMargin = 18;
+    layout->setContentsMargins(18, 14, 0, 14);
+    layout->setVerticalSpacing(10);
+    layout->setHorizontalSpacing(0);
+    layout->setColumnMinimumWidth(1, rightMargin);
+    layout->setColumnStretch(0, 1);
+    layout->addWidget(createHeader(), 0, 0);
     auto *scope =
         new QLabel(QStringLiteral("独立采集准备 → 有界队列 → 统一发送。当前可验证模拟 / "
                                   "回放输入；真实设备采样、共同硬件时钟和物理出线需另行验证。"));
     scope->setObjectName("hint");
     scope->setWordWrap(true);
-    layout->addWidget(scope);
+    layout->addWidget(scope, 1, 0);
     auto *tabs = new QTabWidget;
     p_->tabs = tabs;
-    layout->addWidget(tabs, 1);
+    auto *tabRow = new QHBoxLayout;
+    tabRow->setContentsMargins(0, 0, rightMargin, 0);
+    tabRow->addWidget(tabs);
+    layout->addLayout(tabRow, 2, 0, 1, 2);
+    layout->setRowStretch(2, 1);
     tabs->addTab(createSendPage(), QStringLiteral("发送与网络"));
     auto *receivePage = createReceivePage();
     tabs->addTab(receivePage, QStringLiteral("接收与显示"));
     auto *reportPage = createReportPage();
     tabs->addTab(reportPage, QStringLiteral("逐项验收"));
+    // 新增滚动条使用窗口原有的右边距，避免侵占历史模型视口的宽度。
+    auto *receiveScroll = static_cast<QScrollArea *>(receivePage);
+    auto syncGutter = [tabs, tabRow, receiveScroll] {
+        auto *bar = receiveScroll->verticalScrollBar();
+        const bool occupied = tabs->currentWidget() == receiveScroll && bar->maximum() > bar->minimum();
+        tabRow->setContentsMargins(0, 0, occupied ? std::max(0, 18 - bar->sizeHint().width()) : 18, 0);
+    };
+    connect(tabs, &QTabWidget::currentChanged, this, syncGutter);
+    connect(receiveScroll->verticalScrollBar(), &QScrollBar::rangeChanged, this, syncGutter);
     connect(tabs, &QTabWidget::currentChanged, this, [this, tabs, receivePage, reportPage] {
         if (p_->sending && tabs->currentWidget() != receivePage)
             refreshSender(true);
         else if (tabs->currentWidget() == reportPage)
             p_->acceptance->resizeRowsToContents();
     });
-    layout->addWidget(createLogCard());
+    layout->addWidget(createLogCard(), 3, 0);
     initializeControls();
 }
 
@@ -437,52 +548,39 @@ QWidget *V2Window::createHeader() {
 }
 
 QWidget *V2Window::createSendPage() {
+    auto *scroll = new QScrollArea;
+    scroll->setObjectName("v2SendScroll");
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto *sendPage = new QWidget;
     auto *sendLayout = new QVBoxLayout(sendPage);
+    sendLayout->setSizeConstraint(QLayout::SetMinimumSize);
     sendLayout->setContentsMargins(0, 8, 0, 0);
     sendLayout->setSpacing(9);
     p_->configBox = new QFrame;
     p_->configBox->setObjectName("card");
     auto *grid = new QHBoxLayout(p_->configBox);
     grid->setContentsMargins(16, 12, 16, 12);
-    grid->setSpacing(26);
+    grid->setSpacing(18);
     auto *left = new QFormLayout;
     auto *right = new QFormLayout;
     left->setSpacing(7);
     right->setSpacing(7);
-    grid->addLayout(left);
-    grid->addLayout(right);
-    auto *targets = new QVBoxLayout;
-    targets->setSpacing(6);
-    auto *targetsTitle = new QLabel(QStringLiteral("验收目标"));
-    targetsTitle->setObjectName("sectionTitle");
-    targets->addWidget(targetsTitle);
-    auto chip = [](const QString &value, const QString &caption) {
-        auto *box = new QFrame;
-        box->setObjectName("chip");
-        auto *row = new QHBoxLayout(box);
-        row->setContentsMargins(12, 7, 14, 7);
-        row->setSpacing(9);
-        auto *v = new QLabel(value);
-        v->setObjectName("chipValue");
-        row->addWidget(v);
-        auto *c = new QLabel(caption);
-        c->setObjectName("chipLabel");
-        c->setWordWrap(true);
-        row->addWidget(c, 1);
-        return box;
-    };
-    targets->addWidget(chip(QStringLiteral("≤ 15 ms"), QStringLiteral("NDI 采样到完整首发")));
-    targets->addWidget(chip(QStringLiteral("≤ 18 ms"), QStringLiteral("电生理采样到完整首发")));
-    targets->addWidget(chip(QStringLiteral("< 1 ms"), QStringLiteral("采样与包间隔抖动")));
-    targets->addStretch(1);
-    auto *targetNote =
-        new QLabel(QStringLiteral("计时为本机用户态观测；真实网卡出线时刻需独立验证。"));
-    targetNote->setObjectName("muted");
-    targetNote->setWordWrap(true);
-    targets->addWidget(targetNote);
-    grid->addLayout(targets, 1);
-    sendLayout->addWidget(p_->configBox);
+    left->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    right->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    grid->addLayout(left, 3);
+    grid->addLayout(right, 4);
+    // 工作区高度不足时滚动内容。表单按自然高度排列，避免 Qt 强行压缩行间距使控件互相覆盖。
+    auto *panelHost = new QWidget;
+    panelHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto *panels = new QHBoxLayout(panelHost);
+    panels->setContentsMargins(0, 0, 0, 0);
+    panels->setSpacing(9);
+    panels->addWidget(p_->configBox, 7);
+    p_->ndiStatusPanel = new ui::NdiStatusPanel;
+    panels->addWidget(p_->ndiStatusPanel, 3);
+    sendLayout->addWidget(panelHost);
     p_->profile = new QComboBox;
     p_->profile->setObjectName("v2NetworkProfile");
     p_->profile->addItem(QStringLiteral("100Mbps（备选）"), 100);
@@ -560,7 +658,9 @@ QWidget *V2Window::createSendPage() {
     auto *statusRow = new QHBoxLayout;
     p_->statusBody = line(QStringLiteral("ready"), "v2StatusBody");
     p_->statusBody->setMaxLength(1444);
-    p_->post = new QPushButton(QStringLiteral("发送完整状态快照"));
+    p_->statusBody->setAccessibleName(QStringLiteral("独立 STATUS 报文内容"));
+    p_->post = new QPushButton(QStringLiteral("发送独立 STATUS 报文"));
+    p_->post->setToolTip(QStringLiteral("此报文独立发送。逐帧状态在右侧 NDI 面板设置。"));
     p_->post->setEnabled(false);
     statusRow->addWidget(p_->statusBody);
     statusRow->addWidget(p_->post);
@@ -570,6 +670,7 @@ QWidget *V2Window::createSendPage() {
                QStringLiteral("跳采"), QStringLiteral("首发超期"), QStringLiteral("补发包"),
                QStringLiteral("首发最大耗时 μs")},
               "v2SenderStats");
+    p_->senderStats->setMinimumHeight(102);
     sendLayout->addWidget(p_->senderStats, 1);
     connect(ndiBrowse, &QPushButton::clicked, this, [this] {
         const auto f =
@@ -582,15 +683,30 @@ QWidget *V2Window::createSendPage() {
         if (!f.isEmpty())
             p_->epFile->setText(f);
     });
-    return sendPage;
+    scroll->setWidget(sendPage);
+    sendPage->setAutoFillBackground(false);
+    scroll->viewport()->setAutoFillBackground(false);
+    return scroll;
 }
 
 QWidget *V2Window::createReceivePage() {
     QSettings settings;
+    auto *scroll = new ReceiveScrollArea;
+    scroll->setObjectName("v2ReceiveScroll");
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto *receivePage = new QWidget;
-    auto *rl = new QVBoxLayout(receivePage);
+    auto *pageLayout = new QVBoxLayout(receivePage);
+    pageLayout->setSizeConstraint(QLayout::SetMinimumSize);
+    pageLayout->setContentsMargins(0, 0, 0, 0);
+    pageLayout->setSpacing(8);
+    auto *tracking = new QWidget;
+    tracking->setObjectName("v2TrackingWorkspace");
+    auto *rl = new QVBoxLayout(tracking);
     rl->setContentsMargins(0, 8, 0, 0);
     rl->setSpacing(8);
+    pageLayout->addWidget(tracking, 1);
     auto *rxControls = new QHBoxLayout;
     rxControls->setSpacing(8);
     p_->receiverBind = line("127.0.0.1", "v2ReceiverBind");
@@ -607,18 +723,61 @@ QWidget *V2Window::createReceivePage() {
     p_->receiveState->setObjectName("muted");
     p_->receiveState->setWordWrap(true);
     rl->addWidget(p_->receiveState);
-    p_->toolsTable =
-        table({QStringLiteral("工具"), QStringLiteral("有效性"), QStringLiteral("位置 x/y/z（mm）"),
-               QStringLiteral("四元数 w/x/y/z"), QStringLiteral("质量指标"),
-               QStringLiteral("端口状态"), QStringLiteral("设备帧号")},
-              "v2NdiToolsTable");
+    // 此摘要使用旧版紧凑字节预览所在的行（原内容高 56px）。不在模型上方另插工具条。
+    auto *statusStrip = new QFrame;
+    statusStrip->setObjectName("card");
+    statusStrip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto *stripLayout = new QVBoxLayout(statusStrip);
+    stripLayout->setContentsMargins(12, 7, 12, 8);
+    auto *stripContent = new QWidget;
+    stripContent->setFixedHeight(56);
+    stripLayout->addWidget(stripContent);
+    auto *ndiHead = new QHBoxLayout(stripContent);
+    ndiHead->setContentsMargins(0, 0, 0, 0);
+    auto *ndiTitle = new QLabel(QStringLiteral("NDI 工具"));
+    ndiTitle->setObjectName("sectionTitle");
+    ndiHead->addWidget(ndiTitle);
+    auto *columns = new QComboBox;
+    columns->setObjectName("v2NdiColumns");
+    columns->setAccessibleName(QStringLiteral("NDI 工具表显示列"));
+    columns->addItems(
+        {QStringLiteral("工具与位姿"), QStringLiteral("整帧状态"), QStringLiteral("全部字段")});
+    columns->setCurrentIndex(2);
+    ndiHead->addWidget(columns);
+    p_->ndiStatusSummary = new QLabel(QStringLiteral("等待 NDI 帧"));
+    p_->ndiStatusSummary->setObjectName("v2NdiStatusSummary");
+    p_->ndiStatusSummary->setWordWrap(true);
+    p_->ndiStatusSummary->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    ndiHead->addWidget(p_->ndiStatusSummary, 1);
+    auto *toWave = new QPushButton(QStringLiteral("查看电生理波形 ↓"));
+    toWave->setObjectName("v2ShowWave");
+    ndiHead->addWidget(toWave);
+
+    QStringList headers{QStringLiteral("句柄"),
+                        QStringLiteral("追踪状态"),
+                        QStringLiteral("位置 x/y/z（mm）"),
+                        QStringLiteral("四元数 w/x/y/z"),
+                        QStringLiteral("质量指标"),
+                        QStringLiteral("端口状态"),
+                        QStringLiteral("设备帧号"),
+                        QStringLiteral("导管角色"),
+                        QStringLiteral("导管识别"),
+                        QStringLiteral("鞘管状态")};
+    for (const auto &field : v2::NdiStatusFields)
+        headers << QString::fromUtf8(field.name);
+    p_->toolsTable = table(headers, "v2NdiToolsTable");
+    p_->toolsTable->setMinimumHeight(108);
+    p_->toolsTable->setAccessibleName(QStringLiteral("NDI 工具、位姿与逐帧状态，只读"));
+    p_->toolsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    p_->toolsTable->setWordWrap(false);
+    p_->toolsTable->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    p_->toolsTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    p_->toolsTable->horizontalHeader()->setStretchLastSection(false);
 #ifdef SIM_MODEL_PREVIEW
-    auto *models = new QSplitter(Qt::Horizontal, receivePage);
+    auto *models = new QSplitter(Qt::Horizontal, tracking);
     models->setObjectName("localModelSplitter");
     models->setChildrenCollapsible(false);
     p_->toolsTable->setMinimumWidth(220);
-    p_->toolsTable->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
-    p_->toolsTable->horizontalHeader()->setStretchLastSection(false);
     models->addWidget(p_->toolsTable);
     p_->preview = new model::PreviewPanel(models);
     models->addWidget(p_->preview);
@@ -639,15 +798,39 @@ QWidget *V2Window::createReceivePage() {
     connect(models, &QSplitter::splitterMoved, models, [models] {
         QSettings().setValue("models/splitter", models->saveState());
     });
+    auto *restoreSplit = new QPushButton(QStringLiteral("还原分栏"));
+    restoreSplit->setObjectName("v2RestorePreviewSplit");
+    restoreSplit->setToolTip(QStringLiteral("恢复 NDI 表格与三维预览的原始宽度比例，保留当前模型视角。"));
+    ndiHead->insertWidget(ndiHead->indexOf(toWave), restoreSplit);
+    connect(restoreSplit, &QPushButton::clicked, models, [models] {
+        models->setSizes({430, 750});
+        QSettings().remove("models/splitter");
+    });
     rl->addWidget(models, 1);
 #else
     rl->addWidget(p_->toolsTable, 1);
 #endif
+    rl->addWidget(statusStrip);
     // 坐标每帧都可能变化。固定列宽可避免根据单元格内容反复测量所有工具行。
     p_->toolsTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
-    const std::array<int, 7> toolColumnWidths{80, 110, 300, 340, 110, 110, 120};
+    const std::array<int, 10> toolColumnWidths{52, 82, 174, 202, 86, 92, 90, 76, 96, 104};
     for (int i = 0; i < static_cast<int>(toolColumnWidths.size()); ++i)
         p_->toolsTable->setColumnWidth(i, toolColumnWidths[i]);
+    for (int i = 10; i < headers.size(); ++i)
+        p_->toolsTable->setColumnWidth(
+            i, std::max(108, p_->toolsTable->fontMetrics().horizontalAdvance(headers[i]) + 22));
+    auto *header = p_->toolsTable->horizontalHeader();
+    const std::array<int, 10> toolColumnOrder{0, 7, 2, 3, 1, 8, 9, 4, 5, 6};
+    for (int i = 0; i < int(toolColumnOrder.size()); ++i)
+        header->moveSection(header->visualIndex(toolColumnOrder[i]), i);
+    auto showColumns = [this](int mode) {
+        auto *t = p_->toolsTable;
+        for (int i = 1; i < t->columnCount(); ++i)
+            t->setColumnHidden(i, mode == 0 ? i >= 10 : mode == 1 ? (i < 10 && i != 7) : false);
+        t->horizontalScrollBar()->setValue(0);
+    };
+    connect(columns, &QComboBox::currentIndexChanged, this, showColumns);
+    showColumns(columns->currentIndex());
     p_->epState = new QLabel(QStringLiteral("电生理尚未收到"));
     p_->epState->setObjectName("v2EpState");
     p_->epState->setWordWrap(true);
@@ -692,10 +875,21 @@ QWidget *V2Window::createReceivePage() {
     connect(p_->epScale, &QComboBox::currentIndexChanged, this, [this] {
         p_->wave->setMillivoltsPerDivision(p_->epScale->currentData().toDouble());
     });
+    auto *toTracking = new QPushButton(QStringLiteral("返回 NDI ↑"));
+    toTracking->setObjectName("v2ShowTracking");
+    waveHead->addWidget(toTracking);
+    connect(toWave, &QPushButton::clicked, scroll, [scroll, toTracking] {
+        scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
+        toTracking->setFocus(Qt::ShortcutFocusReason);
+    });
+    connect(toTracking, &QPushButton::clicked, scroll, [scroll, toWave] {
+        scroll->verticalScrollBar()->setValue(0);
+        toWave->setFocus(Qt::ShortcutFocusReason);
+    });
     waveLayout->addLayout(waveHead);
     waveLayout->addWidget(p_->wave, 1);
     p_->wave->setToolTip(QStringLiteral("滚轮缩放，按住左键拖动时间和电压轴，双击恢复默认视野。"));
-    rl->addWidget(waveCard, 1);
+    pageLayout->addWidget(waveCard, 1);
     p_->statusState = new QLabel(QStringLiteral("状态尚未收到"));
     p_->statusState->setObjectName("v2StatusState");
     p_->statusState->setWordWrap(true);
@@ -707,7 +901,13 @@ QWidget *V2Window::createReceivePage() {
     rxStatusRow->addWidget(p_->statusState, 1);
     rxStatusRow->addWidget(p_->association, 1);
     rl->addLayout(rxStatusRow);
-    return receivePage;
+    scroll->setWidget(receivePage);
+#ifdef SIM_MODEL_PREVIEW
+    scroll->retainTrackingWorkspace(tracking);
+#endif
+    receivePage->setAutoFillBackground(false);
+    scroll->viewport()->setAutoFillBackground(false);
+    return scroll;
 }
 
 QWidget *V2Window::createReportPage() {
@@ -772,6 +972,13 @@ void V2Window::initializeControls() {
         p_->log->appendPlainText(QStringLiteral("保存的网络档位无效，已恢复为 1GbE。"));
     }
     p_->profile->setCurrentIndex(index);
+    connect(p_->ndiOn, &QCheckBox::toggled, p_->ndiStatusPanel,
+            &ui::NdiStatusPanel::setSourceEnabled);
+    connect(p_->ndiStatusPanel, &ui::NdiStatusPanel::modeChanged, this, &V2Window::updateBudget);
+    connect(p_->ndiStatusPanel, &ui::NdiStatusPanel::statusEdited, this, [this] {
+        p_->session.setNdiStatus(p_->ndiStatusPanel->status());
+        updateBudget();
+    });
     connect(p_->profile, &QComboBox::currentIndexChanged, this, [this] {
         QSettings().setValue("v2/networkMbps", p_->profile->currentData());
         updateBudget();
@@ -839,6 +1046,8 @@ v2::Config V2Window::selectedConfig() const {
     c.commandPort = static_cast<std::uint16_t>(p_->commandPort->value());
     c.epBytes = static_cast<std::uint32_t>(p_->epBytes->value());
     c.ndiTools = static_cast<std::uint32_t>(p_->tools->value());
+    c.initialNdiStatus = p_->ndiStatusPanel->status();
+    c.ndiStatusEnabled = p_->ndiStatusPanel->sendsStatus();
     c.ndiHandoffGuardUs = static_cast<unsigned>(p_->ndiHandoffGuard->value());
     c.ndiEnabled = p_->ndiOn->isChecked();
     c.epEnabled = p_->epOn->isChecked();
@@ -857,6 +1066,7 @@ v2::Config V2Window::selectedConfig() const {
 
 void V2Window::setSenderControlsLocked(bool locked) {
     p_->configBox->setEnabled(!locked);
+    p_->ndiStatusPanel->setModeLocked(locked);
     p_->start->setEnabled(!locked);
     p_->stop->setEnabled(locked);
     p_->post->setEnabled(locked);
@@ -866,11 +1076,16 @@ void V2Window::setSenderControlsLocked(bool locked) {
 void V2Window::updateBudget() {
     try {
         const auto c = selectedConfig();
-        const auto ndiSize =
-            p_->ndiFile->text().isEmpty() ? 0 : QFileInfo(p_->ndiFile->text()).size();
-        const auto epSize = p_->epFile->text().isEmpty() ? 0 : QFileInfo(p_->epFile->text()).size();
+        const auto ndiSize = c.ndiEnabled && !c.ndiReplayFile.empty()
+                                 ? QFileInfo(p_->ndiFile->text()).size() : 0;
+        const auto epSize = c.epEnabled && !c.epReplayFile.empty()
+                                ? QFileInfo(p_->epFile->text()).size() : 0;
         const auto epPayload = epSize > 0 ? v2::epReplayPayloadBytes(c, epSize) : 0;
-        const auto b = v2::preflight(c, static_cast<std::size_t>(ndiSize), epPayload);
+        const auto ndiPayload =
+            ndiSize > 0 && c.ndiStatusEnabled
+                ? v2::ndiPayloadBytes(static_cast<std::size_t>(ndiSize), c.initialNdiStatus)
+                : static_cast<std::size_t>(ndiSize);
+        const auto b = v2::preflight(c, ndiPayload, epPayload);
         const auto verdict =
             b.feasible ? QStringLiteral(
                              "容量预检通过；主机停顿、状态突发、设备时序和物理出线仍需独立验证。")
@@ -1084,25 +1299,90 @@ std::uint64_t V2Window::applyReceiverView(const QJsonObject &view, unsigned obse
     if (stopChanged || view["ndi"] != p_->lastDisplay["ndi"]) {
         const auto ndi = view["ndi"].toObject();
         const auto tools = ndi["tools"].toArray();
-        if (p_->toolsTable->rowCount() != tools.size())
+        const auto values = ndi["status_values"].toArray();
+        const bool hasStatus = values.size() == qsizetype(v2::NdiStatusFields.size());
+        const bool hasNdi = ndi.contains("frame_id") || hasStatus || !tools.isEmpty();
+        const auto noStatus = QStringLiteral("无附加状态");
+        const auto previous = p_->lastDisplay["ndi"].toObject();
+        const bool valuesChanged = previous["status_values"] != ndi["status_values"] ||
+                                   p_->sharedNdiLabels.front().isNull();
+        auto &shared = p_->sharedNdiLabels;
+        if (valuesChanged)
+            for (std::size_t i = 0; i < shared.size(); ++i)
+                shared[i] = hasStatus ? statusValue(i, values[qsizetype(i)].toInt(-1)) : noStatus;
+        if (stopChanged || previous.isEmpty() || valuesChanged ||
+            previous["stale"] != ndi["stale"] ||
+            previous.contains("frame_id") != ndi.contains("frame_id") ||
+            (previous["tools"].toArray().isEmpty() != tools.isEmpty())) {
+            QString summary = QStringLiteral("等待 NDI 帧");
+            if (hasNdi) {
+                summary = stopped                 ? QStringLiteral("接收已停止 · ")
+                          : ndi["stale"].toBool() ? QStringLiteral("已过期 · ")
+                                                  : QString{};
+                if (!hasStatus) {
+                    summary += QStringLiteral("无附加状态（原始 BX）");
+                } else {
+                    QStringList parts;
+                    for (std::size_t i = 0; i < shared.size(); ++i) {
+                        const auto &field = v2::NdiStatusFields[i];
+                        const int code = values[qsizetype(i)].toInt(-1);
+                        const auto label = code >= 0 && code < int(field.choices.size())
+                                               ? field.choices[code]
+                                               : nullptr;
+                        parts << QStringLiteral("%1 %2").arg(QString::fromUtf8(field.name),
+                                                             label ? QString::fromUtf8(label)
+                                                                   : shared[i]);
+                    }
+                    summary +=
+                        QStringLiteral("整帧共用  ·  ") + parts.join(QStringLiteral("   /   "));
+                }
+            }
+            p_->ndiStatusSummary->setText(summary);
+        }
+        const int oldRows = p_->toolsTable->rowCount();
+        if (oldRows != tools.size())
             p_->toolsTable->setRowCount(tools.size());
         int row = 0;
         for (const auto &value : tools) {
             const auto t = value.toObject();
             const auto state = t["state"].toString();
-            const bool valid = state == "valid" && !ndi["stale"].toBool();
+            const bool valid = state == "valid" && !ndi["stale"].toBool() && !stopped;
+            const auto tracking = state == "valid"            ? QStringLiteral("有效")
+                                  : state == "missing"        ? QStringLiteral("未跟踪")
+                                  : state == "disabled"       ? QStringLiteral("已禁用")
+                                  : state == "invalid status" ? QStringLiteral("端口异常")
+                                                              : state;
             cell(p_->toolsTable, row, 0, text(t["handle"]));
             cell(p_->toolsTable, row, 1,
                  stopped                 ? QStringLiteral("接收已停止")
                  : ndi["stale"].toBool() ? QStringLiteral("已过期")
-                                         : state);
+                                         : tracking);
             cell(p_->toolsTable, row, 2,
-                 valid ? text(t["position"]) : QStringLiteral("无有效位置"));
+                 valid ? bxComponents(t["position"]) : QStringLiteral("无有效位置"));
             cell(p_->toolsTable, row, 3,
-                 valid ? text(t["quaternion"]) : QStringLiteral("无有效姿态"));
-            cell(p_->toolsTable, row, 4, valid ? text(t["quality"]) : QStringLiteral("不适用"));
-            cell(p_->toolsTable, row, 5, text(t["port_status"]));
-            cell(p_->toolsTable, row, 6, text(t["source_frame"]));
+                 valid ? bxComponents(t["quaternion"]) : QStringLiteral("无有效姿态"));
+            cell(p_->toolsTable, row, 4, valid && t["quality"].isDouble()
+                                                 ? QString::number(t["quality"].toDouble(), 'g', 7)
+                                                 : QStringLiteral("不适用"));
+            cell(p_->toolsTable, row, 5,
+                 state == "disabled" ? QStringLiteral("不适用") : text(t["port_status"]));
+            cell(p_->toolsTable, row, 6,
+                 state == "disabled" ? QStringLiteral("不适用") : text(t["source_frame"]));
+            const auto role = hasStatus ? t["role"].toInt() : 0;
+            const bool pfa = role == int(v2::NdiToolRole::Pfa);
+            const bool cs = role == int(v2::NdiToolRole::Cs);
+            cell(p_->toolsTable, row, 7,
+                 !hasStatus ? noStatus
+                 : pfa      ? QStringLiteral("PFA 导管")
+                 : cs       ? QStringLiteral("CS 导管")
+                            : QStringLiteral("未关联"));
+            const auto unbound = hasStatus ? QStringLiteral("—") : noStatus;
+            cell(p_->toolsTable, row, 8, pfa ? shared[1] : cs ? shared[2] : unbound);
+            cell(p_->toolsTable, row, 9, pfa ? shared[4] : cs ? shared[3] : unbound);
+            // 逐工具位姿仍按帧刷新；相同的帧级快照不必反复触碰每个已存在的单元格。
+            if (valuesChanged || row >= oldRows)
+                for (std::size_t i = 0; i < shared.size(); ++i)
+                    cell(p_->toolsTable, row, 10 + int(i), shared[i]);
             ++row;
         }
     }
@@ -1329,7 +1609,7 @@ void V2Window::refreshReceiver(ui::WidgetFrameDrain drain, std::uint64_t drainWa
     if (preview) {
         const auto logStarted = monotonicUs();
         p_->log->appendPlainText(
-            QStringLiteral("NDI 对象 #%1 传输完成（%2 字节，主机完成 %3 μs），提交 BX 解码。")
+            QStringLiteral("NDI 对象 #%1 传输完成（BX %2 字节，主机完成 %3 μs），提交 BX 解码。")
                 .arg(preview->frameId)
                 .arg(preview->bytes.size())
                 .arg(preview->completedUs));
@@ -1670,6 +1950,8 @@ void V2Window::toggleReceiver() {
     p_->previewLog = {};
     p_->previewRequest = {};
     p_->toolsTable->setRowCount(0);
+    p_->sharedNdiLabels = {};
+    p_->ndiStatusSummary->setText(QStringLiteral("等待 NDI 帧"));
     p_->epState->setText(QStringLiteral("电生理尚未收到"));
     p_->wave->clear();
     syncWaveControls();
@@ -1711,18 +1993,20 @@ void V2Window::toggleReceiver() {
                         epPayload = std::shared_ptr<const Bytes>(epOwner, &epOwner->bytes);
                         view["bytes"] = static_cast<qint64>(epPayload->size());
                     } else {
-                        view = ndiDisplay(receiver.latestNdi());
+                        view = ndiDisplay(receiver.latestNdi(), receiver.latestNdiStatus());
                     }
                     view["frame_id"] = static_cast<qint64>(frame.frameId);
                     view["host_completed_us"] = static_cast<qint64>(completed);
                     view["stale"] = false;
 #ifdef SIM_MODEL_PREVIEW
                     std::optional<BxPreview> preview;
-                    if (p_->preview && frame.moduleId == 1)
-                        preview.emplace(
-                            BxPreview{QByteArray(reinterpret_cast<const char *>(frame.bytes.data()),
-                                                 qsizetype(frame.bytes.size())),
-                                      completed, frame.frameId});
+                    if (p_->preview && frame.moduleId == v2::NdiModule) {
+                        const auto offset = receiver.latestNdiBxOffset();
+                        preview.emplace(BxPreview{
+                            QByteArray(reinterpret_cast<const char *>(frame.bytes.data() + offset),
+                                       qsizetype(frame.bytes.size() - offset)),
+                            completed, frame.frameId});
+                    }
 #endif
                     bool notify = false;
                     std::shared_ptr<ui::WidgetWakeTiming> wake;

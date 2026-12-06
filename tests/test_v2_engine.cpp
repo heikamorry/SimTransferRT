@@ -2,6 +2,7 @@
 #include "protocol/V2PacketCodec.h"
 #include "protocol/Checksum.h"
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -255,8 +256,18 @@ void testPreflight() {
     c.linkMbps = 100;
     c.ndiTools = 40;
     auto p = preflight(c);
-    require(p.feasible && p.synchronousWireUs > 17700 && p.synchronousWireUs < 17703,
-            "100M budget");
+    // 40 个有效工具，NDI 两片、EP 143 片，每片的协议和线路开销合计 102 字节。
+    auto budgetMatches = [](const Preflight &budget, unsigned ndiSize) {
+        const double expectedUs = (ndiSize + 204800 + (2 + 143) * 102) * 8.0 / 100;
+        return budget.feasible && budget.ndiBytes == ndiSize &&
+               std::abs(budget.synchronousWireUs - expectedUs) < 0.000001;
+    };
+    require(budgetMatches(p, 1691 + 7), "100M status-prefixed budget");
+    c.initialNdiStatus.roles[4] = NdiToolRole::Cs;
+    require(budgetMatches(preflight(c), 1691 + 7 + 4 + 2), "100M mapped status budget");
+    c.ndiStatusEnabled = false;
+    require(budgetMatches(preflight(c), 1691), "100M legacy BX budget");
+    c.ndiStatusEnabled = true;
     c.ndiTools = 255;
     require(!preflight(c).feasible, "synchronous overload rejected");
     c.linkMbps = 2500;

@@ -65,6 +65,7 @@ struct Capture {
     bool failSend = false;
     bool failFirstRead = false;
     bool requestFirstFragment = false;
+    std::size_t requestAfterPackets = 1;
     std::size_t nackAtPacket = 0;
     bool delayFirstEpFragment = false;
     std::function<void()> onFragment65;
@@ -102,7 +103,8 @@ class Transport : public rt::IUdpTransport {
 
     bool receive(rt::IncomingDatagram &incoming) override {
         ++capture_->receives;
-        if (!capture_->requestFirstFragment || capture_->nackAtPacket || capture_->packets.empty())
+        if (!capture_->requestFirstFragment || capture_->nackAtPacket ||
+            capture_->packets.size() < capture_->requestAfterPackets)
             return false;
         const auto &first = capture_->packets.front();
         const auto nack = rt::v2::encodeNack({first.moduleId, first.frameId, {0}});
@@ -180,6 +182,88 @@ class DeviceModel : public rt::aurora::INdiSource {
         return 320;
     }
 };
+
+void liveNdiSamplingStatus() {
+    using namespace rt::v2;
+
+    // 在第二次设备读取时更新 GUI 配置。此处用同步点，不靠猜测线程运行时间区分新旧帧。
+    struct Gate {
+        std::promise<void> entered;
+        std::shared_future<void> resume;
+    };
+
+    class Device final : public DeviceModel {
+        std::shared_ptr<Gate> gate_;
+        unsigned samples_ = 0;
+
+      public:
+        explicit Device(std::shared_ptr<Gate> g) : DeviceModel(false), gate_(std::move(g)) {}
+
+        rt::aurora::SourceSample read(const rt::aurora::HostClock &clock,
+                                      const std::atomic<bool> &stop) override {
+            if (++samples_ == 2) {
+                gate_->entered.set_value();
+                if (gate_->resume.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+                    throw std::runtime_error("test timed out updating NDI status");
+            }
+            auto s = DeviceModel::read(clock, stop);
+            s.sourceTime = rt::aurora::MappedTime{1000000 + samples_ * 25000ULL, 4};
+            return s;
+        }
+    };
+
+    auto gate = std::make_shared<Gate>();
+    std::promise<void> resume;
+    gate->resume = resume.get_future().share();
+    auto entered = gate->entered.get_future();
+    auto capture = std::make_shared<Capture>();
+    capture->requestFirstFragment = true;
+    capture->requestAfterPackets = 3;
+    Session session(factory(capture), [gate] {
+        return std::make_unique<Device>(gate);
+    });
+    Config c;
+    c.epEnabled = false;
+    c.frameLimit = 3;
+    c.initialNdiStatus.values = {1, 0, 0, 0, 1, 0, 1};
+    c.initialNdiStatus.roles = {{std::uint8_t{1}, NdiToolRole::Cs}};
+    NdiFrameStatus changed;
+    changed.values = {0, 1, 1, 2, 0, 1, 3};
+    changed.roles = {{std::uint8_t{1}, NdiToolRole::Pfa}};
+    session.start(c);
+    const bool reached = entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    session.setNdiStatus(changed);
+    resume.set_value();
+    const auto result = session.wait();
+    require(reached && result.success && capture->packets.size() == 4,
+            "three NDI samples and a delayed NACK must reach the transport");
+    const auto &packets = capture->packets;
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto prefix = decodeNdiStatusPrefix(packets[i].payload);
+        const auto original = rt::aurora::generateSample(1, i * 8);
+        require(!packets[i].retransmission && packets[i].frameId == 1 + i && prefix.status &&
+                    packets[i].payload.size() == prefix.bxOffset + original.size() &&
+                    std::equal(original.begin(), original.end(),
+                               packets[i].payload.begin() + prefix.bxOffset),
+                "sampling must preserve the device's original BX including its CRC");
+        // 开始读第二帧时已锁定快照；在读取中途提交的整组配置应从下一帧生效。
+        const auto &expected = i < 2 ? c.initialNdiStatus : changed;
+        require(prefix.status->values == expected.values && prefix.status->roles == expected.roles,
+                "each NDI frame must use the complete snapshot from the start of its sample");
+    }
+    require(packets[3].retransmission && packets[3].frameId == packets[0].frameId &&
+                packets[3].timestampUs == packets[0].timestampUs &&
+                packets[3].payload == packets[0].payload,
+            "a repaired frame must retain its sampled status even after a live edit");
+
+    auto legacy = std::make_shared<Capture>();
+    c.frameLimit = 1;
+    c.ndiStatusEnabled = false;
+    const auto oldRun = run(c, factory(legacy));
+    require(oldRun.success && legacy->packets.size() == 1 &&
+                rt::aurora::decodeBx(legacy->packets[0].payload).tools.size() == c.ndiTools,
+            "legacy transmission must still send directly decodable bare BX");
+}
 
 void statusOnly() {
     auto capture = std::make_shared<Capture>();
@@ -780,6 +864,7 @@ void oversizedDeviceReplyOnObservedLink() {
 int main() {
     try {
         initialSubmissionVerdict();
+        liveNdiSamplingStatus();
         statusOnly();
         producerWaitCancellation();
         producerSessionRestart();

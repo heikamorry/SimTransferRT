@@ -106,7 +106,11 @@ Preflight preflight(const Config &c, std::size_t ndi, std::size_t ep, unsigned l
     Preflight p;
     p.selectedMbps = c.linkMbps;
     p.effectiveMbps = effectiveMbps(c, liveLinkMbps);
-    p.ndiBytes = c.ndiEnabled ? (ndi ? ndi : 11 + 42 * c.ndiTools) : 0;
+    if (c.ndiEnabled) {
+        const auto simulatedBxSize = 11 + 42 * c.ndiTools;
+        p.ndiBytes = ndi ? ndi : (c.ndiStatusEnabled
+            ? ndiPayloadBytes(simulatedBxSize, c.initialNdiStatus) : simulatedBxSize);
+    }
     p.epBytes = c.epEnabled ? (ep ? ep : c.epBytes) : 0;
     const auto nw = p.ndiBytes ? wireBytes(p.ndiBytes) : 0;
     const auto ew = p.epBytes ? wireBytes(p.epBytes) : 0;

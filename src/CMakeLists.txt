@@ -61,7 +61,7 @@ if(SIM_WITH_QT)
     add_library(sim_ep_waveview STATIC ui/WaveView.cpp)
     target_link_libraries(sim_ep_waveview PUBLIC sim_rt_core Qt6::Widgets)
     qt_add_executable(SimTransfer
-        main.cpp ui/V2Window.cpp ui/V2Window.h ../resources/resources.qrc
+        main.cpp ui/V2Window.cpp ui/V2Window.h ui/NdiStatusPanel.cpp ../resources/resources.qrc
     )
     if(WIN32)
         # 为资源管理器及任务栏嵌入原生图标。同一 ICO 还通过 Qt 资源提供给应用内部使用。

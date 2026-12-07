@@ -7,6 +7,7 @@
 #include "ui/MedicalBackdrop.h"
 #include "ui/WaveView.h"
 #include "sources/EpReplayChunk.h"
+#include "sources/AuroraCodec.h"
 #include "support/V2CliOptions.h"
 #include <QApplication>
 #include <QCheckBox>
@@ -19,6 +20,7 @@
 #include <QJsonDocument>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
@@ -158,6 +160,9 @@ void settingsAndLocking() {
                 "GUI first default must be 1G with exactly three profiles");
         profile->setCurrentIndex(profile->findData(2500));
         require(w.selectedConfig().linkMbps == 2500, "GUI profile not in run config");
+        auto *budget = child<QLabel>(w, "v2Budget");
+        require(budget->text().contains(QStringLiteral("2500 Mbps")) && budget->toolTip().isEmpty(),
+                "capacity preview should update inline without a hover tooltip");
         w.setSenderControlsLocked(true);
         require(!profile->isEnabled(), "profile editable during preparation/running/stopping");
         require(!child<QPushButton>(w, "v2Start")->isEnabled(), "second start allowed while busy");
@@ -173,6 +178,62 @@ void settingsAndLocking() {
         rt::V2Window w;
         require(w.selectedConfig().linkMbps == 1000, "invalid stored profile not reset to 1G");
     }
+}
+
+void ndiEditorSources() {
+    QSettings().clear();
+    rt::V2Window w;
+    auto *handle = child<QComboBox>(w, "v2NdiHandle");
+    auto *role = child<QComboBox>(w, "v2NdiToolRole");
+    auto *count = child<QSpinBox>(w, "v2NdiTools");
+    auto *replay = child<QLineEdit>(w, "v2NdiReplay");
+    require(handle->count() == 4 && handle->itemData(0).toInt() == 1 &&
+                handle->itemData(3).toInt() == 4 && handle->findData(0) < 0,
+            "simulation must offer only its four actual BX handles");
+    role->setCurrentIndex(role->findData(2));
+    handle->setCurrentIndex(handle->findData(4));
+    role->setCurrentIndex(role->findData(1));
+    count->setValue(2);
+    const auto remaining = w.selectedConfig().initialNdiStatus.tools;
+    require(handle->count() == 2 && remaining.size() == 1 && remaining.count(1),
+            "reducing simulation tool count must retain only existing handles");
+    count->setValue(0);
+    require(handle->count() == 0 && !role->isEnabled() &&
+                w.selectedConfig().initialNdiStatus.tools.empty(),
+            "zero simulated tools must leave no editable or sendable bindings");
+    count->setValue(255);
+    require(handle->count() == 255 && handle->itemData(254).toInt() == 255,
+            "last simulated handle unavailable");
+    handle->setCurrentIndex(handle->findData(42));
+    role->setCurrentIndex(role->findData(1));
+
+    QTemporaryDir dir;
+    rt::aurora::Reply reply;
+    rt::aurora::Tool tool;
+    tool.handle = 42;
+    tool.status = rt::aurora::HandleStatus::Missing;
+    reply.tools.push_back(tool);
+    tool.handle = 0;
+    tool.status = rt::aurora::HandleStatus::Disabled;
+    reply.tools.push_back(tool);
+    const auto bytes = rt::aurora::encodeBx(reply);
+    QFile file(dir.filePath("sparse.bx"));
+    require(file.open(QIODevice::WriteOnly) &&
+                file.write(reinterpret_cast<const char *>(bytes.data()), bytes.size()) == qint64(bytes.size()),
+            "could not write sparse replay fixture");
+    file.close();
+    replay->setText(file.fileName());
+    require(handle->count() == 2 && handle->itemData(0).toInt() == 0 &&
+                handle->itemData(1).toInt() == 42 && w.selectedConfig().initialNdiStatus.tools.empty(),
+            "replay must discover its own handles and discard simulation bindings");
+    role->setCurrentIndex(role->findData(2));
+    require(w.selectedConfig().initialNdiStatus.tools.count(0), "real replay handle zero is selectable");
+    replay->setText(dir.filePath("missing.bx"));
+    require(!handle->count() && w.selectedConfig().initialNdiStatus.tools.empty(),
+            "invalid replay path retained stale tool handles");
+    replay->clear();
+    require(handle->count() == 255 && handle->currentData().toInt() == 1,
+            "clearing replay did not restore the actual simulation handles");
 }
 
 void liveNdiStatus() {
@@ -194,21 +255,43 @@ void liveNdiStatus() {
     auto *mode = child<QCheckBox>(w, "v2NdiStatusEnabled");
     auto *handle = child<QComboBox>(w, "v2NdiHandle");
     auto *role = child<QComboBox>(w, "v2NdiToolRole");
-    const int values[] = {1, 1, 1, 2, 1, 2, 2};
+    auto field = [&](int i) {
+        return child<QComboBox>(w, qPrintable(QStringLiteral("v2NdiStatus%1").arg(i)));
+    };
     for (int i = 0; i < 7; ++i) {
-        auto *combo = child<QComboBox>(w, qPrintable(QStringLiteral("v2NdiStatus%1").arg(i)));
+        auto *combo = field(i);
         bool hasBuddy = false;
         for (const auto *label : w.findChildren<QLabel *>())
             hasBuddy |= label->buddy() == combo;
         require(hasBuddy && !combo->isEditable(), "NDI status label/enum input missing");
-        combo->setCurrentIndex(combo->findData(values[i]));
+        require(combo->isHidden() && !combo->isEnabled(), "an unbound tool exposed editable status");
     }
     auto assign = [&](int h, int r) {
         handle->setCurrentIndex(handle->findData(h));
         role->setCurrentIndex(role->findData(r));
     };
     assign(1, 2);
+    require(!field(2)->isHidden() && !field(3)->isHidden() && field(6)->isHidden(),
+            "CS editor must show its recognition and sheath fields");
+    field(2)->setCurrentIndex(field(2)->findData(1));
+    field(3)->setCurrentIndex(field(3)->findData(2));
+    assign(2, 1);
+    field(4)->setCurrentIndex(field(4)->findData(2));
     assign(3, 1);
+    const int pfaValues[] = {1, 1, -1, -1, 1, 2, 2};
+    for (int i = 0; i < 7; ++i) {
+        require(field(i)->isHidden() == (pfaValues[i] < 0), "incorrect PFA status field visibility");
+        if (pfaValues[i] >= 0)
+            field(i)->setCurrentIndex(field(i)->findData(pfaValues[i]));
+    }
+    handle->setCurrentIndex(handle->findData(2));
+    require(field(4)->currentData().toInt() == 2 && field(6)->currentData().toInt() == 0,
+            "two PFA handles shared their status values");
+    assign(2, 2);
+    assign(2, 1);
+    require(field(4)->currentData().toInt() == 0, "role reassignment restored an obsolete value");
+    handle->setCurrentIndex(handle->findData(3));
+    require(field(6)->currentData().toInt() == 2, "selecting another tool lost the first tool's state");
     const auto evidence = qEnvironmentVariable("SIM_NDI_SCREENSHOTS");
     QJsonObject measurements;
     auto capture = [&](const char *file) {
@@ -279,11 +362,12 @@ void liveNdiStatus() {
         panelTabs->setCurrentIndex(0);
         w.resize(1100, 760);
         capture("sender-compact.png");
-        for (int i = 1; i < 7; ++i) {
-            auto field = [&](int j) {
-                return child<QComboBox>(w, qPrintable(QStringLiteral("v2NdiStatus%1").arg(j)))->geometry();
-            };
-            require(!field(i).intersects(field(i-1)), "status choices overlap in a compact window");
+        QRect previous;
+        for (int i = 0; i < 7; ++i) {
+            if (field(i)->isHidden())
+                continue;
+            require(!field(i)->geometry().intersects(previous), "status choices overlap in a compact window");
+            previous = field(i)->geometry();
         }
         checkCompactScroll("v2SendScroll", "sender-compact-scrolled.png");
         w.resize(1350, 900);
@@ -316,7 +400,9 @@ void liveNdiStatus() {
     require(until([&] {
         return shown(0, 7, "CS") && shown(2, 7, "PFA") &&
                shown(0, 9, QStringLiteral("出鞘")) && shown(2, 9, QStringLiteral("入鞘")) &&
-               shown(0, 16, QStringLiteral("消融中"));
+               shown(0, 16, QStringLiteral("NaN")) && shown(2, 12, QStringLiteral("NaN")) &&
+               shown(1, 16, QStringLiteral("消融准备")) && shown(2, 16, QStringLiteral("消融中")) &&
+               shown(3, 13, QStringLiteral("NaN"));
     }), "failed to display the transmitted status and handle-specific sheath states");
     auto *ablation = child<QComboBox>(w, "v2NdiStatus6");
     require(!mode->isEnabled() && ablation->isEnabled(), "live status controls locked incorrectly");
@@ -325,10 +411,10 @@ void liveNdiStatus() {
     QKeyEvent end(QEvent::KeyPress, Qt::Key_End, Qt::NoModifier);
     QApplication::sendEvent(ablation, &end);
     assign(1, 0);
-    assign(2, 1);
     pages->setCurrentIndex(1);
     require(until([&] {
-        return shown(0, 16, QStringLiteral("消融完成")) && !shown(0, 7, "CS") &&
+        return shown(2, 16, QStringLiteral("消融完成")) && shown(1, 16, QStringLiteral("消融准备")) &&
+               shown(0, 13, QStringLiteral("NaN")) && !shown(0, 7, "CS") &&
                shown(1, 7, "PFA") && shown(2, 7, "PFA");
     }), "live edits did not reach the subsequent NDI frames");
     auto *columns = child<QComboBox>(w, "v2NdiColumns");
@@ -439,6 +525,18 @@ void presentation() {
     for (int col = 0; col < tools->columnCount(); ++col)
         require(tools->item(0, col) && !(tools->item(0, col)->flags() & Qt::ItemIsEditable),
                 "a receiver data cell advertises edit support");
+    require(tools->item(0, 16)->text() == "NaN", "raw BX must show absent ablation as NaN");
+    // 老报告的角色仍可显示，但其顶层七项状态没有逐句柄采样值。
+    auto legacyTool = tool;
+    legacyTool["role"] = int(rt::v2::NdiToolRole::Pfa);
+    auto legacyNdi = ndi;
+    legacyNdi["tools"] = QJsonArray{legacyTool};
+    legacyNdi["status_values"] = QJsonArray{1, 1, 0, 0, 2, 2, 3};
+    view["ndi"] = legacyNdi;
+    w.presentReceiverReport(QJsonObject{{"display", view}});
+    require(child<QLabel>(w, "v2NdiStatusSummary")->text().contains(QStringLiteral("旧版整帧状态")) &&
+                tools->item(0, 7)->text().contains("PFA") && tools->item(0, 16)->text() == "NaN",
+            "legacy frame-wide values presented as a tool sample");
     auto missing = tool;
     missing["state"] = "missing";
     ndi["tools"] = QJsonArray{missing};
@@ -881,6 +979,7 @@ int main(int argc, char **argv) {
             QFile style(":/styles/light.qss");
             require(style.open(QIODevice::ReadOnly), "production stylesheet unavailable");
             app.setStyleSheet(QString::fromUtf8(style.readAll()));
+            ndiEditorSources();
             liveNdiStatus();
             std::cout << "NDI status live loopback passed\n";
             return 0;
@@ -897,6 +996,7 @@ int main(int argc, char **argv) {
         iconIdentity();
         cli();
         settingsAndLocking();
+        ndiEditorSources();
         liveNdiStatus();
         liveLifecycle();
         std::cout << "V2 icon identity, CLI, profile persistence, stop locking, consumer "

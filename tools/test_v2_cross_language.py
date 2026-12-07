@@ -8,7 +8,7 @@ import struct
 import subprocess
 import zlib
 from v2_protocol import *
-from v2_receiver import decode_bx,crc16
+from v2_receiver import decode_bx,decode_ndi_payload,crc16
 
 def run(probe):
     vectors=[]
@@ -35,6 +35,12 @@ def run(probe):
     data=decode_data(bytes.fromhex(emitted[1]));assert data.payload==bytes.fromhex(emitted[0][3:]) and data.module_id==1
     assert decode_nack(bytes.fromhex(emitted[2])).indices==(0,7,1460)
     assert decode_status(bytes.fromhex(emitted[3])).payload==bytes([0,1,255])
+    assert emitted[4].startswith('ts:')
+    tool1, tool2 = decode_ndi_payload(bytes.fromhex(emitted[4][3:]))['tools']
+    assert (tool1['handle'], tool1['catheter_role'], tool1['status_values']) == (
+        1, 'PFA', [1, 1, None, None, 2, 1, 3])
+    assert (tool2['handle'], tool2['catheter_role'], tool2['status_values']) == (
+        2, 'CS', [None, None, 1, 2, None, None, None])
     return {'pass':True,'python_to_cpp_valid_vectors':len(vectors),'python_to_cpp_invalid_vectors':len(bad),'cpp_to_python_vectors':len(emitted)}
 
 if __name__=='__main__':

@@ -39,24 +39,23 @@ std::string hex(const std::uint8_t *p, std::size_t n) {
 
 void ndiStatusLayout() {
     using namespace rt::v2;
-    NdiFrameStatus status;
-    status.values = {1, 0, 1, 2, 1, 2, 3};
     const rt::Bytes seven{1, 0, 1, 2, 1, 2, 3};
     const auto bx = rt::aurora::generateSample(2, 16);
-    require(encodeNdiStatusPrefix(status) == seven, "unbound appendix has exactly seven bytes");
-    status.roles = {{std::uint8_t{0xf0}, NdiToolRole::Cs}, {std::uint8_t{7}, NdiToolRole::Pfa}};
     const rt::Bytes mapped{1, 0, 1, 2, 1, 2, 3, 'H', 'M', 2, 0, 7, 1, 0xf0, 2};
-    require(encodeNdiStatusPrefix(status) == mapped, "incorrect handle-role wire layout");
     auto withBx = [&](rt::Bytes prefix) {
         prefix.insert(prefix.end(), bx.begin(), bx.end());
         return prefix;
     };
     auto plain = decodeNdiStatusPrefix(withBx(seven));
     auto bound = decodeNdiStatusPrefix(withBx(mapped));
-    require(plain.bxOffset == 7 && plain.status && plain.status->roles.empty() &&
-                bound.bxOffset == mapped.size() && bound.status &&
-                bound.status->values == status.values && bound.status->roles == status.roles,
-            "status snapshot or offset did not survive decoding");
+    require(plain.bxOffset == 7 && plain.status && plain.status->legacy &&
+                plain.status->legacy->roles.empty() && plain.status->tools.empty() &&
+                bound.bxOffset == mapped.size() && bound.status && bound.status->legacy &&
+                bound.status->legacy->roles.at(7) == NdiToolRole::Pfa &&
+                bound.status->legacy->roles.at(0xf0) == NdiToolRole::Cs &&
+                bound.status->tools.empty(),
+            "legacy status and role data must remain frame-scoped");
+    rejects([&] { encodeNdiStatusPrefix(*bound.status); });
     const auto legacy = decodeNdiStatusPrefix(bx);
     require(legacy.bxOffset == 0 && !legacy.status, "legacy BX manufactured a status snapshot");
 
@@ -66,7 +65,7 @@ void ndiStatusLayout() {
         auto value = seven;
         for (unsigned v = 0; v <= limits[i]; ++v) {
             value[i] = static_cast<std::uint8_t>(v);
-            require(decodeNdiStatusPrefix(withBx(value)).status->values[i] == v,
+            require(decodeNdiStatusPrefix(withBx(value)).status->legacy->values[i] == v,
                     "documented status value rejected");
         }
         value[i] = static_cast<std::uint8_t>(limits[i] + 1);
@@ -88,12 +87,57 @@ void ndiStatusLayout() {
     rejects([&] {
         decodeNdiStatusPrefix(seven);
     });
+    const auto empty = encodeNdiStatusPrefix({});
+    require(empty == rt::Bytes{'T', 'S', 1, 0, 0}, "empty TS selection has a five-byte header");
+    const auto noBindings = decodeNdiStatusPrefix(withBx(empty));
+    require(noBindings.bxOffset == 5 && noBindings.status && !noBindings.status->legacy &&
+                noBindings.status->tools.empty(),
+            "empty per-tool configuration was treated as bare BX or legacy status");
+    NdiFrameStatus status;
+    auto &pfa = status.tools.try_emplace(1, NdiToolRole::Pfa).first->second;
+    pfa.values[1] = std::uint8_t{1};
+    pfa.values[4] = std::uint8_t{2};
+    pfa.values[6] = std::uint8_t{3};
+    auto &cs = status.tools.try_emplace(2, NdiToolRole::Cs).first->second;
+    cs.values[3] = std::uint8_t{2};
+    status.tools.try_emplace(3, NdiToolRole::Pfa);
+    const rt::Bytes encoded{'T', 'S', 1, 3, 0,
+                            1, 1, 0, 1, 2, 0, 3,  // PFA: fields 1, 2, 5, 6, 7
+                            2, 2, 0, 2,           // CS: fields 3, 4
+                            3, 1, 0, 0, 0, 0, 0}; // Independent default PFA values
+    require(encodeNdiStatusPrefix(status) == encoded &&
+                ndiPayloadBytes(bx.size(), status) == encoded.size() + bx.size(),
+            "applicable fields must be encoded only for their own tool");
+    const auto parsed = decodeNdiStatusPrefix(withBx(encoded));
+    require(parsed.bxOffset == encoded.size() && parsed.status && !parsed.status->legacy &&
+                parsed.status->tools == status.tools && !parsed.status->tools.at(2).values[6] &&
+                parsed.status->tools.at(1).values[6] == 3 && parsed.status->tools.at(3).values[6] == 0,
+            "per-handle values, unavailable fields or BX offset lost");
+
+    for (auto patch : {std::pair<unsigned, unsigned>{2, 2}, {3, 0}, {4, 2},
+                       {6, 3}, {7, 2}, {12, 1}, {15, 3}}) {
+        auto invalid = encoded;
+        invalid[patch.first] = static_cast<std::uint8_t>(patch.second);
+        rejects([&] { decodeNdiStatusPrefix(withBx(invalid)); });
+    }
+    for (std::size_t size = 0; size <= encoded.size(); ++size) {
+        const rt::Bytes truncated(encoded.begin(), encoded.begin() + size);
+        rejects([&] { decodeNdiStatusPrefix(truncated); });
+    }
+    cs.values[6] = std::uint8_t{1};
+    rejects([&] { encodeNdiStatusPrefix(status); });
+    cs.values[6].reset();
+    cs.values[3].reset();
+    rejects([&] { encodeNdiStatusPrefix(status); });
+    cs.values[3] = std::uint8_t{3};
+    rejects([&] { encodeNdiStatusPrefix(status); });
+    cs.values[3] = std::uint8_t{0};
     for (unsigned h = 0; h < 256; ++h)
-        status.roles[static_cast<std::uint8_t>(h)] = NdiToolRole::Pfa;
+        status.tools.try_emplace(static_cast<std::uint8_t>(h), NdiToolRole::Pfa);
     auto all = encodeNdiStatusPrefix(status);
-    require(all[9] == 0 && all[10] == 1 &&
-                decodeNdiStatusPrefix(withBx(all)).status->roles == status.roles,
-            "full 8-bit handle space must not wrap the map count");
+    require(all[3] == 0 && all[4] == 1 &&
+                decodeNdiStatusPrefix(withBx(all)).status->tools == status.tools,
+            "full 8-bit BX handle space must not wrap the entry count");
     require(ndiPayloadBytes(rt::MaxFrameBytes - all.size(), status) == rt::MaxFrameBytes,
             "inclusive frame size limit with status header");
     rejects([&] {
@@ -176,6 +220,16 @@ int main(int argc, char **argv) {
             s.payload = {0, 1, 255};
             d = rt::v2::encodeStatus(s);
             std::cout << hex(d.bytes.data(), d.size) << '\n';
+            rt::v2::NdiFrameStatus status;
+            auto &pfa = status.tools.try_emplace(1, rt::v2::NdiToolRole::Pfa).first->second;
+            pfa.values = {std::uint8_t{1}, std::uint8_t{1}, std::nullopt, std::nullopt,
+                          std::uint8_t{2}, std::uint8_t{1}, std::uint8_t{3}};
+            auto &cs = status.tools.try_emplace(2, rt::v2::NdiToolRole::Cs).first->second;
+            cs.values[2] = std::uint8_t{1};
+            cs.values[3] = std::uint8_t{2};
+            auto payload = rt::v2::encodeNdiStatusPrefix(status);
+            payload.insert(payload.end(), f.bytes.begin(), f.bytes.end());
+            std::cout << "ts:" << hex(payload.data(), payload.size()) << '\n';
             return 0;
         }
         ndiStatusLayout();

@@ -333,8 +333,7 @@ int main(int argc, char **argv) {
             // 线上携带角色和状态，预览仍应从第一条原始 BX 解出三点。
             auto wireObject = object;
             rt::v2::NdiFrameStatus status;
-            status.values[6] = 2;
-            status.roles[0x0A] = rt::v2::NdiToolRole::Pfa;
+            status.tools.try_emplace(0x0A, rt::v2::NdiToolRole::Pfa).first->second.values[6] = 2;
             const auto prefix = rt::v2::encodeNdiStatusPrefix(status);
             wireObject.bytes.insert(wireObject.bytes.begin(), prefix.begin(), prefix.end());
             auto objectPacket = rt::v2::encodeData(wireObject, 0);
@@ -346,9 +345,19 @@ int main(int argc, char **argv) {
                     return !bxObject.isEmpty() &&
                            info->text().contains(QString("NDI 帧 #%1").arg(object.frameId)) &&
                            state->text().contains("3 点") && live->rowCount() == 1 &&
-                           live->item(0, 0) && live->item(0, 0)->text() == "10";
+                           live->item(0, 0) && live->item(0, 0)->text() == "10" &&
+                           live->item(0, 16) && live->item(0, 16)->text().contains(QStringLiteral("消融中")) &&
+                           live->item(0, 12) && live->item(0, 12)->text() == "NaN";
                 },
                 5000);
+            const auto ndiExport = w.reportForExport()["receiver"].toObject()["display"]
+                                       .toObject()["ndi"].toObject();
+            const auto toolExport = ndiExport["tools"].toArray().at(0).toObject();
+            const auto exportedValues = toolExport["status_values"].toArray();
+            expect(ndiExport["status_scope"] == "per_tool" && !ndiExport.contains("status_values") &&
+                       toolExport["handle"].toInt() == 0x0a &&
+                       exportedValues == QJsonArray{0, 0, QJsonValue::Null, QJsonValue::Null, 0, 0, 2},
+                   "export must retain the tool's valid zero codes and null inapplicable fields");
             // 暂停 GUI 事件投递，但让接收线程继续。过时预览应在进入 Qt 事件队列前就合并，
             // 避免界面暂停时积压大对象。
             auto *log = w.findChild<QPlainTextEdit *>();

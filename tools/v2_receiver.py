@@ -75,16 +75,47 @@ def decode_bx(data):
         raise ProtocolError('Aurora record count/length')
     return {'tools':tools, 'system_status':struct.unpack_from('<H',data,offset)[0]}
 
-# 附件 1 是整帧快照。仅显式绑定的句柄获得导管角色，BX 的有效性与端口状态单独保留。
+# 七项的顺序与附件 1 一致。TS v1 按角色只编码适用字段。
 NDI_STATUS_FIELDS = ('pfa_connected', 'pfa_catheter_connected', 'cs_catheter_connected',
                      'cs_sheath', 'pfa_sheath', 'ball_contact', 'ablation')
 _STATUS_MAX = (1, 1, 1, 2, 2, 2, 3)
+_ROLE_FIELDS = {1: (0, 1, 4, 5, 6), 2: (2, 3)}
+
+def _decode_tool_statuses(data):
+    if len(data) < 5 or data[2] != 1:
+        raise ProtocolError('NDI truncated or unknown tool status version')
+    count, = struct.unpack_from('<H', data, 3)
+    if count > 256:
+        raise ProtocolError('NDI tool status count')
+    offset = 5
+    entries = {}
+    for _ in range(count):
+        if offset + 2 > len(data):
+            raise ProtocolError('NDI truncated tool status entry')
+        handle, role = data[offset:offset+2]
+        offset += 2
+        if role not in _ROLE_FIELDS or handle in entries:
+            raise ProtocolError('NDI duplicate handle or invalid catheter role')
+        fields = _ROLE_FIELDS[role]
+        if offset + len(fields) > len(data):
+            raise ProtocolError('NDI truncated catheter status values')
+        values = [None] * len(NDI_STATUS_FIELDS)
+        for field in fields:
+            value = data[offset]
+            offset += 1
+            if value > _STATUS_MAX[field]:
+                raise ProtocolError('NDI invalid catheter status value')
+            values[field] = value
+        entries[handle] = (role, values)
+    return offset, entries
 
 def decode_ndi_payload(payload):
     data = memoryview(payload)
     magic = b'\xc4\xa5'
-    offset, status, roles = 0, None, {}
-    if data[:2] != magic:
+    offset, status, entries = 0, None, {}
+    if data[:2] == b'TS':
+        offset, entries = _decode_tool_statuses(data)
+    elif data[:2] != magic:
         codes = data[:7]
         if len(codes) != 7 or any(value > maximum for value, maximum in zip(codes, _STATUS_MAX)):
             raise ProtocolError('NDI status snapshot')
@@ -99,9 +130,9 @@ def decode_ndi_payload(payload):
                 raise ProtocolError('NDI handle map length')
             for _ in range(count):
                 handle, role = data[offset:offset+2]
-                if handle in roles or role not in (1, 2):
+                if handle in entries or role not in (1, 2):
                     raise ProtocolError('NDI duplicate handle or invalid catheter role')
-                roles[handle] = 'PFA' if role == 1 else 'CS'
+                entries[handle] = (role, None)
                 offset += 2
     # 模型对象可串接若干条 BX。逐条校验后，实时工具表取最后一条。
     last = None
@@ -116,8 +147,10 @@ def decode_ndi_payload(payload):
         raise ProtocolError('NDI missing BX')
     last['frame_status'] = status
     for tool in last['tools']:
-        if tool['handle'] in roles:
-            tool['catheter_role'] = roles[tool['handle']]
+        role, values = entries.get(tool['handle'], (None, None))
+        tool['status_values'] = values if values is not None else [None] * len(NDI_STATUS_FIELDS)
+        if role is not None:
+            tool['catheter_role'] = 'PFA' if role == 1 else 'CS'
     return last
 
 class Distribution:

@@ -122,8 +122,11 @@ def summarize(case, arm, result, expected_sha, receiver_sha):
                                               'requested_fragments', 'completion')})
         metrics['unaccounted_built_frames'] = (tx['built'] - rx['completed'] if joint.get('paired')
                                               and 'built' in tx and 'completed' in rx else None)
-        # 旧版基线没有随帧状态配置，比较工具未设置任何句柄绑定。
-        prefix_size = 7 if s.get('config', {}).get('ndi_frame_status_enabled') else 0
+        # 本比较未配置句柄。TS1 空表占 5 字节，旧版整帧状态占 7 字节。
+        config = s.get('config', {})
+        prefix_size = 0
+        if config.get('ndi_frame_status_enabled'):
+            prefix_size = 5 if config.get('ndi_status_format') == 'TS1' else 7
         payload = prefix_size + 11 + 42 * tools if m == '1' else size
         if tx.get('payload_bytes') != payload:
             reasons.append(f'模块 {m} 载荷字节不符')

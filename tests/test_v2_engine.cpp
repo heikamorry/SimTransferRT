@@ -262,9 +262,11 @@ void testPreflight() {
         return budget.feasible && budget.ndiBytes == ndiSize &&
                std::abs(budget.synchronousWireUs - expectedUs) < 0.000001;
     };
-    require(budgetMatches(p, 1691 + 7), "100M status-prefixed budget");
-    c.initialNdiStatus.roles[4] = NdiToolRole::Cs;
-    require(budgetMatches(preflight(c), 1691 + 7 + 4 + 2), "100M mapped status budget");
+    require(budgetMatches(p, 1691 + 5), "100M empty tool status budget");
+    c.initialNdiStatus.tools.try_emplace(4, NdiToolRole::Cs);
+    require(budgetMatches(preflight(c), 1691 + 5 + 4), "100M CS status budget");
+    c.initialNdiStatus.tools.try_emplace(2, NdiToolRole::Pfa);
+    require(budgetMatches(preflight(c), 1691 + 5 + 4 + 7), "100M mixed tool status budget");
     c.ndiStatusEnabled = false;
     require(budgetMatches(preflight(c), 1691), "100M legacy BX budget");
     c.ndiStatusEnabled = true;

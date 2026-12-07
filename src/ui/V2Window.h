@@ -36,6 +36,7 @@ class V2Window final : public QMainWindow {
     QWidget *createReportPage();
     QWidget *createLogCard();
     void initializeControls();
+    void updateNdiHandles(bool sourceChanged);
     void startSending();
     void stopSending();
     void toggleReceiver();

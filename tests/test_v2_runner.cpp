@@ -225,11 +225,13 @@ void liveNdiSamplingStatus() {
     Config c;
     c.epEnabled = false;
     c.frameLimit = 3;
-    c.initialNdiStatus.values = {1, 0, 0, 0, 1, 0, 1};
-    c.initialNdiStatus.roles = {{std::uint8_t{1}, NdiToolRole::Cs}};
+    auto &initialTool = c.initialNdiStatus.tools.try_emplace(1, NdiToolRole::Cs).first->second;
+    initialTool.values[2] = 1;
+    initialTool.values[3] = 2;
     NdiFrameStatus changed;
-    changed.values = {0, 1, 1, 2, 0, 1, 3};
-    changed.roles = {{std::uint8_t{1}, NdiToolRole::Pfa}};
+    auto &changedTool = changed.tools.try_emplace(1, NdiToolRole::Pfa).first->second;
+    changedTool.values[1] = 1;
+    changedTool.values[6] = 3;
     session.start(c);
     const bool reached = entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     session.setNdiStatus(changed);
@@ -248,8 +250,10 @@ void liveNdiSamplingStatus() {
                 "sampling must preserve the device's original BX including its CRC");
         // 开始读第二帧时已锁定快照；在读取中途提交的整组配置应从下一帧生效。
         const auto &expected = i < 2 ? c.initialNdiStatus : changed;
-        require(prefix.status->values == expected.values && prefix.status->roles == expected.roles,
-                "each NDI frame must use the complete snapshot from the start of its sample");
+        const auto &received = prefix.status->tools.at(1);
+        require(prefix.status->tools.size() == 1 && received.role == expected.tools.at(1).role &&
+                    received.values == expected.tools.at(1).values,
+                "each NDI frame must retain the role and values from the start of its sample");
     }
     require(packets[3].retransmission && packets[3].frameId == packets[0].frameId &&
                 packets[3].timestampUs == packets[0].timestampUs &&

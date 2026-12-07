@@ -71,12 +71,13 @@ void reassembledNdiStatusFollowsAcceptedSample() {
     deliver(r, f, 0, 102, true);
     const auto s = r.snapshot(102);
     const std::array<std::uint8_t, 7> values{1, 0, 1, 2, 1, 2, 3};
-    check(s.modules[0].consumed == 1 && s.ndiStatus && s.ndiStatus->values == values &&
+    check(s.modules[0].consumed == 1 && s.ndiStatus && s.ndiStatus->tools.empty() &&
+              s.ndiStatus->legacy && s.ndiStatus->legacy->values == values &&
               s.ndiBxOffset == rawHeader.size() && s.latest[0].frame->bytes == f.bytes &&
               s.ndi.tools.size() == 40 && s.ndi.tools[0].handle == 0xa1 &&
-              s.ndiStatus->roles.at(s.ndi.tools[0].handle) == NdiToolRole::Cs &&
-              s.ndiStatus->roles.at(s.ndi.tools[1].handle) == NdiToolRole::Pfa &&
-              !s.ndiStatus->roles.count(s.ndi.tools[2].handle),
+              s.ndiStatus->legacy->roles.at(s.ndi.tools[0].handle) == NdiToolRole::Cs &&
+              s.ndiStatus->legacy->roles.at(s.ndi.tools[1].handle) == NdiToolRole::Pfa &&
+              !s.ndiStatus->legacy->roles.count(s.ndi.tools[2].handle),
           "reassembled status or handle association differs from the accepted pose");
 
     auto old = makePayload(7, rt::Bytes(7, 0));
@@ -90,7 +91,8 @@ void reassembledNdiStatusFollowsAcceptedSample() {
     deliver(r, corruptBx, 1, 107);
     auto stale = r.snapshot(107);
     check(stale.latest[0].frame->frameId == 8 && stale.ndiStatus &&
-              stale.ndiStatus->values == values && stale.modules[0].consumed == 1 &&
+              stale.ndiStatus->legacy && stale.ndiStatus->legacy->values == values &&
+              stale.modules[0].consumed == 1 &&
               stale.modules[0].businessErrors == 1 && stale.statusApplied == 1 &&
               stale.status.payload == rt::Bytes{9, 8, 7},
           "late, damaged or independent STATUS packet replaced the NDI sample");
@@ -100,6 +102,25 @@ void reassembledNdiStatusFollowsAcceptedSample() {
     check(r.snapshot(109).latest[0].frame->frameId == 10 && !r.latestNdiStatus() &&
               r.latestNdiBxOffset() == 0 && r.latestNdi().tools.size() == 40,
           "legacy sample inherited stale application status");
+
+    NdiFrameStatus byHandle;
+    byHandle.tools.try_emplace(0xa1, NdiToolRole::Pfa).first->second.values[6] = 3;
+    byHandle.tools.try_emplace(2, NdiToolRole::Pfa).first->second.values[6] = 1;
+    byHandle.tools.try_emplace(3, NdiToolRole::Cs).first->second.values[3] = 2;
+    std::swap(bx.tools[0], bx.tools[2]); // BX 顺序与前缀的句柄顺序不同。
+    const auto perTool = makePayload(11, encodeNdiStatusPrefix(byHandle));
+    deliver(r, perTool, 1, 110);
+    check(!r.latestNdiStatus(), "a partial sample published tool configuration");
+    deliver(r, perTool, 0, 111, true);
+    const auto &status = r.latestNdiStatus();
+    check(status && !status->legacy && status->tools.size() == 3, "tool-scoped snapshot missing");
+    const auto &accepted = r.latestNdi().tools;
+    const auto &cs = status->tools.at(accepted[0].handle);
+    check(cs.role == NdiToolRole::Cs && cs.values[3] == 2 && !cs.values[6] &&
+              status->tools.at(accepted[1].handle).values[6] == 1 &&
+              status->tools.at(accepted[2].handle).values[6] == 3 &&
+              !status->tools.count(accepted[3].handle),
+          "accepted tool values must stay independent of BX order and catheter type");
 }
 
 void recoveredReplayChunkKeepsCurrentFrame() {

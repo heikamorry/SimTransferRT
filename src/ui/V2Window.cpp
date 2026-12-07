@@ -19,6 +19,7 @@
 #include <QDir>
 #include <QEvent>
 #include <QDesktopServices>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -252,25 +253,43 @@ QJsonObject ndiDisplay(const aurora::Reply &reply,
                         {"quality", tool.quality},
                         {"port_status", static_cast<qint64>(tool.portStatus)},
                         {"source_frame", static_cast<qint64>(tool.frameNumber)}};
+        QJsonArray values;
+        const v2::NdiToolStatus *bound = nullptr;
         if (status) {
-            const auto it = status->roles.find(tool.handle);
-            if (it != status->roles.end())
-                row["role"] = int(it->second);
+            const auto it = status->tools.find(tool.handle);
+            if (it != status->tools.end()) {
+                bound = &it->second;
+                row["role"] = int(bound->role);
+            } else if (status->legacy) {
+                const auto &roles = status->legacy->roles;
+                const auto legacyRole = roles.find(tool.handle);
+                if (legacyRole != roles.end())
+                    row["role"] = int(legacyRole->second);
+            }
         }
+        for (std::size_t i = 0; i < v2::NdiStatusFields.size(); ++i)
+            values.append(bound && bound->values[i] ? QJsonValue(int(*bound->values[i]))
+                                                    : QJsonValue(QJsonValue::Null));
+        row["status_values"] = values;
         rows.append(row);
     }
     QJsonObject view{{"tools", rows}};
-    if (status) {
+    if (status && status->legacy) {
         QJsonArray values;
-        for (const auto code : status->values)
+        for (const auto code : status->legacy->values)
             values.append(code);
         view["status_values"] = values;
+    } else if (status) {
+        view["status_scope"] = QStringLiteral("per_tool");
     }
     return view;
 }
 
-// 七项状态属于同一采样帧。导管列根据明确关联的角色分别取其中两项。
-QString statusValue(std::size_t i, int code) {
+// JSON 用 null 表示缺失或不适用，表格显示为 NaN。合法的 0 保留其枚举含义。
+QString statusValue(std::size_t i, const QJsonValue &value) {
+    if (value.isNull() || value.isUndefined())
+        return QStringLiteral("NaN");
+    const int code = value.toInt(-1);
     static const auto labels = [] {
         std::array<std::array<QString, 4>, v2::NdiStatusFields.size()> result{};
         for (std::size_t i = 0; i < result.size(); ++i) {
@@ -379,7 +398,6 @@ struct V2Window::Impl {
     QTableWidget *acceptance = nullptr;
     QTableWidget *toolsTable = nullptr;
     QLabel *ndiStatusSummary = nullptr;
-    std::array<QString, v2::NdiStatusFields.size()> sharedNdiLabels;
     ui::WaveView *wave = nullptr;
     QSpinBox *epSampleRate = nullptr;
     int rawSampleRate = 2000;
@@ -741,7 +759,7 @@ QWidget *V2Window::createReceivePage() {
     columns->setObjectName("v2NdiColumns");
     columns->setAccessibleName(QStringLiteral("NDI 工具表显示列"));
     columns->addItems(
-        {QStringLiteral("工具与位姿"), QStringLiteral("整帧状态"), QStringLiteral("全部字段")});
+        {QStringLiteral("工具与位姿"), QStringLiteral("工具状态"), QStringLiteral("全部字段")});
     columns->setCurrentIndex(2);
     ndiHead->addWidget(columns);
     p_->ndiStatusSummary = new QLabel(QStringLiteral("等待 NDI 帧"));
@@ -767,7 +785,7 @@ QWidget *V2Window::createReceivePage() {
         headers << QString::fromUtf8(field.name);
     p_->toolsTable = table(headers, "v2NdiToolsTable");
     p_->toolsTable->setMinimumHeight(108);
-    p_->toolsTable->setAccessibleName(QStringLiteral("NDI 工具、位姿与逐帧状态，只读"));
+    p_->toolsTable->setAccessibleName(QStringLiteral("NDI 工具、位姿与逐工具状态，只读"));
     p_->toolsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     p_->toolsTable->setWordWrap(false);
     p_->toolsTable->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
@@ -974,6 +992,12 @@ void V2Window::initializeControls() {
     p_->profile->setCurrentIndex(index);
     connect(p_->ndiOn, &QCheckBox::toggled, p_->ndiStatusPanel,
             &ui::NdiStatusPanel::setSourceEnabled);
+    connect(p_->tools, &QSpinBox::valueChanged, this, [this] {
+        if (p_->ndiFile->text().trimmed().isEmpty())
+            updateNdiHandles(false);
+    });
+    connect(p_->ndiFile, &QLineEdit::textChanged, this, [this] { updateNdiHandles(true); });
+    updateNdiHandles(true);
     connect(p_->ndiStatusPanel, &ui::NdiStatusPanel::modeChanged, this, &V2Window::updateBudget);
     connect(p_->ndiStatusPanel, &ui::NdiStatusPanel::statusEdited, this, [this] {
         p_->session.setNdiStatus(p_->ndiStatusPanel->status());
@@ -1064,6 +1088,32 @@ v2::Config V2Window::selectedConfig() const {
     return c;
 }
 
+void V2Window::updateNdiHandles(bool sourceChanged) {
+    const auto path = p_->ndiFile->text().trimmed();
+    std::vector<std::uint8_t> handles;
+    if (path.isEmpty()) {
+        for (int h = 1; h <= p_->tools->value(); ++h)
+            handles.push_back(static_cast<std::uint8_t>(h));
+    } else {
+        // 发送端一次回放一条完整 BX 回复，只读取受协议长度限制的本条回复。
+        QFile file(path);
+        if (QFileInfo(path).isFile() && file.open(QIODevice::ReadOnly) &&
+            file.size() <= qint64(aurora::MaxBxReplyBytes)) {
+            const auto bytes = file.read(aurora::MaxBxReplyBytes + 1);
+            try {
+                const auto reply = aurora::decodeBx(
+                    reinterpret_cast<const std::uint8_t *>(bytes.constData()), std::size_t(bytes.size()));
+                for (const auto &tool : reply.tools)
+                    handles.push_back(tool.handle);
+                std::sort(handles.begin(), handles.end());
+            } catch (const ProtocolError &) {
+                // 用户正在输入路径或文件无效时清空候选，启动回放时由采集器报告具体错误。
+            }
+        }
+    }
+    p_->ndiStatusPanel->setAvailableHandles(handles, sourceChanged);
+}
+
 void V2Window::setSenderControlsLocked(bool locked) {
     p_->configBox->setEnabled(!locked);
     p_->ndiStatusPanel->setModeLocked(locked);
@@ -1102,7 +1152,6 @@ void V2Window::updateBudget() {
                 .arg(b.epBytes)
                 .arg(b.synchronousWireUs / 1000, 0, 'f', 3)
                 .arg(verdict));
-        p_->budget->setToolTip(QString::fromStdString(b.reason));
     } catch (const std::exception &e) {
         p_->budget->setText(QString::fromUtf8(e.what()));
     }
@@ -1115,6 +1164,8 @@ void V2Window::startSending() {
             return;
     }
     try {
+        if (!p_->ndiFile->text().trimmed().isEmpty())
+            updateNdiHandles(false);
         auto c = selectedConfig();
         c.runId = QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss-zzz").toStdString();
         v2::validateConfig(c);
@@ -1299,52 +1350,44 @@ std::uint64_t V2Window::applyReceiverView(const QJsonObject &view, unsigned obse
     if (stopChanged || view["ndi"] != p_->lastDisplay["ndi"]) {
         const auto ndi = view["ndi"].toObject();
         const auto tools = ndi["tools"].toArray();
-        const auto values = ndi["status_values"].toArray();
-        const bool hasStatus = values.size() == qsizetype(v2::NdiStatusFields.size());
-        const bool hasNdi = ndi.contains("frame_id") || hasStatus || !tools.isEmpty();
-        const auto noStatus = QStringLiteral("无附加状态");
+        const auto legacyValues = ndi["status_values"].toArray();
+        const bool hasLegacyStatus = legacyValues.size() == qsizetype(v2::NdiStatusFields.size());
+        const bool perTool = ndi["status_scope"] == QStringLiteral("per_tool");
+        const bool hasNdi =
+            ndi.contains("frame_id") || hasLegacyStatus || perTool || !tools.isEmpty();
         const auto previous = p_->lastDisplay["ndi"].toObject();
-        const bool valuesChanged = previous["status_values"] != ndi["status_values"] ||
-                                   p_->sharedNdiLabels.front().isNull();
-        auto &shared = p_->sharedNdiLabels;
-        if (valuesChanged)
-            for (std::size_t i = 0; i < shared.size(); ++i)
-                shared[i] = hasStatus ? statusValue(i, values[qsizetype(i)].toInt(-1)) : noStatus;
-        if (stopChanged || previous.isEmpty() || valuesChanged ||
+        const auto previousTools = previous["tools"].toArray();
+        const bool statusScopeChanged = previous["status_scope"] != ndi["status_scope"] ||
+                                        previous.contains("status_values") != hasLegacyStatus;
+        if (stopChanged || previous.isEmpty() || statusScopeChanged ||
+            previous["status_values"] != ndi["status_values"] ||
             previous["stale"] != ndi["stale"] ||
             previous.contains("frame_id") != ndi.contains("frame_id") ||
-            (previous["tools"].toArray().isEmpty() != tools.isEmpty())) {
+            previousTools.isEmpty() != tools.isEmpty()) {
             QString summary = QStringLiteral("等待 NDI 帧");
             if (hasNdi) {
                 summary = stopped                 ? QStringLiteral("接收已停止 · ")
                           : ndi["stale"].toBool() ? QStringLiteral("已过期 · ")
                                                   : QString{};
-                if (!hasStatus) {
-                    summary += QStringLiteral("无附加状态（原始 BX）");
-                } else {
+                if (hasLegacyStatus) {
                     QStringList parts;
-                    for (std::size_t i = 0; i < shared.size(); ++i) {
-                        const auto &field = v2::NdiStatusFields[i];
-                        const int code = values[qsizetype(i)].toInt(-1);
-                        const auto label = code >= 0 && code < int(field.choices.size())
-                                               ? field.choices[code]
-                                               : nullptr;
-                        parts << QStringLiteral("%1 %2").arg(QString::fromUtf8(field.name),
-                                                             label ? QString::fromUtf8(label)
-                                                                   : shared[i]);
-                    }
-                    summary +=
-                        QStringLiteral("整帧共用  ·  ") + parts.join(QStringLiteral("   /   "));
-                }
+                    for (std::size_t i = 0; i < v2::NdiStatusFields.size(); ++i)
+                        parts << QStringLiteral("%1 %2").arg(
+                            QString::fromUtf8(v2::NdiStatusFields[i].name),
+                            statusValue(i, legacyValues.at(i)));
+                    summary += QStringLiteral("旧版整帧状态 · ") + parts.join(QStringLiteral(" / "));
+                } else if (perTool)
+                    summary += QStringLiteral("逐工具状态 · NaN 表示该工具无此项状态值");
+                else
+                    summary += QStringLiteral("无附加状态（原始 BX）");
             }
             p_->ndiStatusSummary->setText(summary);
         }
         const int oldRows = p_->toolsTable->rowCount();
         if (oldRows != tools.size())
             p_->toolsTable->setRowCount(tools.size());
-        int row = 0;
-        for (const auto &value : tools) {
-            const auto t = value.toObject();
+        for (int row = 0; row < tools.size(); ++row) {
+            const auto t = tools.at(row).toObject();
             const auto state = t["state"].toString();
             const bool valid = state == "valid" && !ndi["stale"].toBool() && !stopped;
             const auto tracking = state == "valid"            ? QStringLiteral("有效")
@@ -1368,22 +1411,30 @@ std::uint64_t V2Window::applyReceiverView(const QJsonObject &view, unsigned obse
                  state == "disabled" ? QStringLiteral("不适用") : text(t["port_status"]));
             cell(p_->toolsTable, row, 6,
                  state == "disabled" ? QStringLiteral("不适用") : text(t["source_frame"]));
-            const auto role = hasStatus ? t["role"].toInt() : 0;
+            if (row < oldRows && row < previousTools.size() && !statusScopeChanged) {
+                const auto previousTool = previousTools.at(row).toObject();
+                if (previousTool["role"] == t["role"] &&
+                    previousTool["status_values"] == t["status_values"])
+                    continue;
+            }
+            const auto role = t["role"].toInt();
             const bool pfa = role == int(v2::NdiToolRole::Pfa);
             const bool cs = role == int(v2::NdiToolRole::Cs);
             cell(p_->toolsTable, row, 7,
-                 !hasStatus ? noStatus
-                 : pfa      ? QStringLiteral("PFA 导管")
-                 : cs       ? QStringLiteral("CS 导管")
-                            : QStringLiteral("未关联"));
-            const auto unbound = hasStatus ? QStringLiteral("—") : noStatus;
-            cell(p_->toolsTable, row, 8, pfa ? shared[1] : cs ? shared[2] : unbound);
-            cell(p_->toolsTable, row, 9, pfa ? shared[4] : cs ? shared[3] : unbound);
-            // 逐工具位姿仍按帧刷新；相同的帧级快照不必反复触碰每个已存在的单元格。
-            if (valuesChanged || row >= oldRows)
-                for (std::size_t i = 0; i < shared.size(); ++i)
-                    cell(p_->toolsTable, row, 10 + int(i), shared[i]);
-            ++row;
+                 pfa                        ? QStringLiteral("PFA 导管")
+                 : cs                       ? QStringLiteral("CS 导管")
+                 : perTool || hasLegacyStatus ? QStringLiteral("未关联")
+                                              : QStringLiteral("无附加状态"));
+            const auto values = t["status_values"].toArray();
+            std::array<QString, v2::NdiStatusFields.size()> labels;
+            for (std::size_t i = 0; i < labels.size(); ++i) {
+                const bool applicable = perTool && role == int(v2::NdiStatusFields[i].role);
+                labels[i] = applicable && qsizetype(i) < values.size()
+                                ? statusValue(i, values.at(i)) : QStringLiteral("NaN");
+                cell(p_->toolsTable, row, 10 + int(i), labels[i]);
+            }
+            cell(p_->toolsTable, row, 8, pfa ? labels[1] : cs ? labels[2] : QStringLiteral("NaN"));
+            cell(p_->toolsTable, row, 9, pfa ? labels[4] : cs ? labels[3] : QStringLiteral("NaN"));
         }
     }
     if (stopChanged || view["ep"] != p_->lastDisplay["ep"]) {
@@ -1950,7 +2001,6 @@ void V2Window::toggleReceiver() {
     p_->previewLog = {};
     p_->previewRequest = {};
     p_->toolsTable->setRowCount(0);
-    p_->sharedNdiLabels = {};
     p_->ndiStatusSummary->setText(QStringLiteral("等待 NDI 帧"));
     p_->epState->setText(QStringLiteral("电生理尚未收到"));
     p_->wave->clear();

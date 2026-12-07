@@ -24,10 +24,32 @@ class V2ReceiverTests(unittest.TestCase):
         self.assertEqual(list(business['frame_status'].values()), list(codes))
         self.assertEqual([x.get('catheter_role') for x in business['tools']], [None, 'CS', 'PFA'])
         self.assertNotIn('position_mm', business['tools'][1])
-        self.assertEqual(decode_ndi_payload(codes+bx)['tools'], decode_bx(bx)['tools'])
+        for received, original in zip(decode_ndi_payload(codes+bx)['tools'], decode_bx(bx)['tools']):
+            self.assertEqual(received['status_values'], [None]*7)
+            self.assertEqual({k: received[k] for k in original}, original)
         receiver.receive(encode_data(1, 2, 101, bx, 0), 102)
         self.assertIsNone(receiver.latest[1]['business']['frame_status'])
         self.assertNotIn('catheter_role', receiver.latest[1]['business']['tools'][1])
+
+    def test_per_handle_status_and_role_after_reassembly(self):
+        bx = sample_bx()
+        # 打乱条目顺序。句柄 1 和 3 都是 PFA，但各自的状态不同。
+        prefix = (b'TS\x01\x03\x00' + bytes((3, 1, 0, 1, 1, 2, 3)) +
+                  bytes((2, 2, 1, 2)) + bytes((1, 1, 1, 0, 0, 1, 0)))
+        payload = prefix + bx*26
+        receiver = Receiver()
+        for i in reversed(range((len(payload) + STEP - 1)//STEP)):
+            receiver.receive(encode_data(1, 1, 100, payload, i), 100)
+        result = receiver.latest[1]['business']
+        self.assertIsNone(result['frame_status'])
+        tools = result['tools']
+        self.assertEqual([t['catheter_role'] for t in tools], ['PFA', 'CS', 'PFA'])
+        self.assertEqual(tools[0]['status_values'], [1, 0, None, None, 0, 1, 0])
+        self.assertEqual(tools[1]['status_values'], [None, None, 1, 2, None, None, None])
+        self.assertEqual(tools[2]['status_values'], [0, 1, None, None, 1, 2, 3])
+        for tool in decode_ndi_payload(b'TS\x01\x00\x00' + bx)['tools']:
+            self.assertEqual(tool['status_values'], [None]*7)
+            self.assertNotIn('catheter_role', tool)
 
     def test_malformed_ndi_status_never_replaces_latest(self):
         bx = sample_bx()
@@ -37,6 +59,10 @@ class V2ReceiverTests(unittest.TestCase):
                      bytes(7)+b'HM\x00\x00'+bx, bytes(7)+b'HM\x02',
                      bytes(7)+b'HM\x02\x00\x01\x02\x01\x01'+bx,
                      bytes(7)+b'HM\x01\x00\x01\x03'+bx, bytes(7)+b'HM\x01\x01'+bx]
+        malformed.extend(prefix + bx for prefix in (
+            b'TS\x02\x00\x00', b'TS\x01\x01\x01', b'TS\x01\x01\x00\x01\x03',
+            b'TS\x01\x01\x00\x01\x02\x00\x03', b'TS\x01\x01\x00\x01\x02\x00',
+            b'TS\x01\x02\x00' + bytes((1, 2, 0, 1))*2))
         for i, invalid in enumerate((2, 2, 2, 3, 3, 3, 4)):
             s = bytearray(7)
             s[i] = invalid

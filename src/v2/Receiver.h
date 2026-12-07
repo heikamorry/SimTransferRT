@@ -80,7 +80,7 @@ struct ReceiverSnapshot {
     std::array<ReceiveModuleStats, 2> modules{};
     std::array<ReceiveView, 2> latest{};
     rt::aurora::Reply ndi;
-    std::optional<NdiFrameStatus> ndiStatus;
+    std::optional<NdiFrameStatus> ndiStatus; // 逐工具值按 BX 句柄关联。旧版整帧值单独保存在 legacy。
     std::size_t ndiBxOffset = 0; // 原始 BX 区间为 latest[0].frame->bytes 从该位置至帧末尾。
     Status status;
     bool hasStatus = false;

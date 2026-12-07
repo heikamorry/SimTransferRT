@@ -30,7 +30,7 @@ struct Config {
     std::uint32_t initialNdiId = 1;     //起始NDI编号
     std::uint32_t initialEpId = 1;      //起始电生理编号
     std::uint32_t initialStatusSequence = 1;    //起始状态序
-    std::uint32_t epBytes = 204800;     //电生理帧长
+    std::uint32_t epBytes = 0;          // 非零时使用指定字节数的压力测试数据。
     std::uint32_t ndiTools = 4;         //NDI工具数
     bool ndiEnabled = true;             //是否启用NDI
     bool ndiStatusEnabled = true;       // 关闭时保持旧接收端需要的裸 BX 线格式。
@@ -38,6 +38,7 @@ struct Config {
     bool epEnabled = true;              //是否启用电生理
     unsigned ndiHz = 60;                //NDI传输帧率
     unsigned epHz = 50;                 //电生理传输帧率
+    unsigned epSimulationSampleRateHz = 2000; // 内置单通道波形每秒采样点数。
     std::string ndiReplayFile;          //ndi回放文件路径   
     std::string epReplayFile;           //EP回放文件路径
     unsigned epReplaySampleRateHz = 0;  // 0 preserves the opaque, repeated-frame replay format.
@@ -48,6 +49,12 @@ struct Config {
     // 便于验收时区分人为丢包与发送错误。
     FaultConfig faults;     //故障配置
     std::uint8_t faultModule = 2;   //故障注入的目标模块，1选中NDI，2选中EP
+
+    unsigned epSampleRateHz() const {
+        if (!epReplayFile.empty())
+            return epReplaySampleRateHz;
+        return epBytes == 0 ? epSimulationSampleRateHz : 0;
+    }
 };
 
 //链接观测
@@ -82,6 +89,6 @@ unsigned effectiveMbps(const Config &, unsigned liveLinkMbps = 0);  //获取有�
 Preflight preflight(const Config &, std::size_t actualNdiBytes = 0, std::size_t actualEpBytes = 0,
                     unsigned liveLinkMbps = 0); //预检函数
 void validateConfig(const Config &);    //检验配置是否合理
-std::size_t epReplayPayloadBytes(const Config &, std::uint64_t fileBytes);  //返回EP回放负载大小
+std::size_t epPayloadBytes(const Config &, std::uint64_t fileBytes); // 模拟或回放的最大单帧应用负载
 LinkObservation observeLink(const Config &);  //观测链接函数
 } // 命名空间 rt::v2 结束

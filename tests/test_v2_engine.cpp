@@ -253,6 +253,19 @@ void testCacheStopAndLate() {
 
 void testPreflight() {
     Config c;
+    require(preflight(c).epBytes == 200, "default simulation: 40 float32 samples and 40-byte header");
+    c.epSimulationSampleRateHz = 2013;
+    require(preflight(c).epBytes == 204, "simulation budget must cover the longer fractional frame");
+    c.epSimulationSampleRateHz = 25;
+    c.ndiEnabled = false;
+    require(preflight(c).epBytes == 44 && preflight(c).bitsPerSecond == 25 * 8 * wireBytes(44),
+            "rates below the frame cadence send one sample at its acquisition rate");
+    c.epSimulationSampleRateHz = 17451;
+    require(preflight(c).epBytes == 1440 &&
+                preflight(c).bitsPerSecond == 8 * (49 * wireBytes(1436) + wireBytes(1440)),
+            "one longer group per second crosses the fragment boundary");
+    c.ndiEnabled = true;
+    c.epBytes = 204800;
     c.linkMbps = 100;
     c.ndiTools = 40;
     auto p = preflight(c);

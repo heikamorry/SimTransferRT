@@ -25,7 +25,9 @@ class WaveView final : public QWidget {
         return bool(history_);
     }
 
+    bool isContinuousSimulation() const;
     bool replayEndSeen() const;
+    // Continuous streams report the observed end sample (exclusive).
     std::uint64_t totalSamples() const;
     std::uint64_t receivedSampleCount() const;
     std::uint64_t historyFirstSample() const;

@@ -261,7 +261,13 @@ int WaveView::sampleRateHz() const {
     return history_ ? history_->rate : sampleRateHz_;
 }
 
+bool WaveView::isContinuousSimulation() const {
+    return history_ && history_->total == ep::OpenEndedSamples;
+}
+
 std::uint64_t WaveView::totalSamples() const {
+    if (isContinuousSimulation())
+        return history_->end;
     return history_ ? history_->total : sampleCount();
 }
 
@@ -484,9 +490,10 @@ WaveView::Axes WaveView::axes() const {
         a.span = manualSpanMs_;
         a.xDiv = manualXDiv_;
     } else if (history_) {
-        const double totalMs = (history_->total - history_->first - 1) * 1000.0 / sampleRateHz();
+        const double totalMs = (totalSamples() - history_->first - 1) * 1000.0 / sampleRateHz();
         const bool full = streamOverview_ || history_->eof;
-        a.span = std::max(1000.0 / sampleRateHz(), full ? totalMs : std::min(1000.0, totalMs));
+        const double followMs = isContinuousSimulation() ? 1000.0 : std::min(1000.0, totalMs);
+        a.span = std::max(1000.0 / sampleRateHz(), full ? totalMs : followMs);
         a.left = full ? 0 : std::max(0.0, duration - a.span);
         a.xDiv = timeDivision(a.span / 5);
     } else {
@@ -529,7 +536,7 @@ void WaveView::wheelEvent(QWheelEvent *event) {
         event->ignore();
         return;
     }
-    const double fullMs = std::max(1000.0, (totalSamples() - 1) * 1000.0 / sampleRateHz());
+    const double fullMs = std::max(1000.0, (totalSamples() - historyFirstSample() - 1) * 1000.0 / sampleRateHz());
     const double multiplier = std::pow(1.32, std::clamp(turns, -32., 32.));
     // At either limit keep the time and voltage scales coupled.
     const double maxZoom =
@@ -631,11 +638,15 @@ void WaveView::drawScope(QPainter &p) const {
             maximum = std::max(maximum, entry.second.max);
         }
         finite = history_->invalid < history_->received;
-        heading = QStringLiteral("%1   ·   已收 %2 点   ·   记录 %3 点   ·   %4 Hz")
-                      .arg(history_->eof ? QStringLiteral("末块已到") : QStringLiteral("回放中"))
-                      .arg(history_->received)
-                      .arg(history_->total)
-                      .arg(history_->rate);
+        if (isContinuousSimulation())
+            heading = QStringLiteral("连续采样   ·   窗口内已收 %1 点   ·   %2 Hz")
+                          .arg(history_->received).arg(history_->rate);
+        else
+            heading = QStringLiteral("%1   ·   已收 %2 点   ·   记录 %3 点   ·   %4 Hz")
+                          .arg(history_->eof ? QStringLiteral("末块已到") : QStringLiteral("接收中"))
+                          .arg(history_->received)
+                          .arg(history_->total)
+                          .arg(history_->rate);
         if (history_->first)
             heading += QStringLiteral("   ·   显示最近 %1 点").arg(count);
     } else if (finite) {

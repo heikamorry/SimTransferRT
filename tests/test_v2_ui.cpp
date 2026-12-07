@@ -7,6 +7,7 @@
 #include "ui/MedicalBackdrop.h"
 #include "ui/WaveView.h"
 #include "sources/EpReplayChunk.h"
+#include "sources/EpWaveformData.h"
 #include "sources/AuroraCodec.h"
 #include "support/V2CliOptions.h"
 #include <QApplication>
@@ -112,6 +113,17 @@ void cli() {
     rejects({"--fault-module", "0"});
     rejects({"--network-profile"});
     rejects({"--no-ndi", "--no-ep"});
+    const auto simulated = parse({"--ep-sample-rate", "18001"}).config;
+    require(simulated.epSimulationSampleRateHz == 18001 && !simulated.epBytes && simulated.epReplayFile.empty(),
+            "sample rate alone must configure the simulated waveform");
+    for (const auto &file : {parse({"--ep-sample-rate", "1234", "--ep-replay", "capture.bin"}).config,
+                             parse({"--ep-replay", "capture.bin", "--ep-sample-rate", "1234"}).config})
+        require(file.epReplaySampleRateHz == 1234 &&
+                    file.epSimulationSampleRateHz == rt::v2::Config{}.epSimulationSampleRateHz &&
+                    file.epReplayFile == "capture.bin",
+                "file playback rate depends on argument order or changes the simulation rate");
+    rejects({"--ep-bytes", "512", "--ep-sample-rate", "2000"});
+    rejects({"--ep-sample-rate", "2000", "--ep-bytes", "512"});
     const auto o = parse({"--protocol", "v2", "--duration", "0.125", "--target", "192.0.2.10",
                           "--command-port", "0", "--ep-bytes", "200000", "--ndi-tools", "40",
                           "--observed-link-mbps", "100", "--path-limit-mbps", "1000"});
@@ -163,6 +175,24 @@ void settingsAndLocking() {
         auto *budget = child<QLabel>(w, "v2Budget");
         require(budget->text().contains(QStringLiteral("2500 Mbps")) && budget->toolTip().isEmpty(),
                 "capacity preview should update inline without a hover tooltip");
+        auto *rate = child<QSpinBox>(w, "v2EpReplayRate");
+        auto *file = child<QLineEdit>(w, "v2EpReplay");
+        require(!w.findChild<QSpinBox *>("v2EpBytes") && rate->minimum() == 1 && rate->value() == 2000 &&
+                    w.selectedConfig().epBytes == 0 &&
+                    budget->text().contains(QStringLiteral("200 字节（1 个 UDP 分片）")),
+                "automatic simulation must size each frame from the sample rate");
+        rate->setValue(18001);
+        require(w.selectedConfig().epSimulationSampleRateHz == 18001 &&
+                    budget->text().contains(QStringLiteral("1484 字节（2 个 UDP 分片）")),
+                "changing the sample rate did not recalculate the largest simulated frame");
+        file->setText(QStringLiteral("capture.bin"));
+        require(rate->minimum() == 0 && w.selectedConfig().epReplaySampleRateHz == 18001,
+                "selecting file replay lost the sample rate");
+        rate->setValue(0);
+        require(w.selectedConfig().epReplaySampleRateHz == 0, "raw file replay is unavailable");
+        file->clear();
+        require(rate->minimum() == 1 && w.selectedConfig().epSimulationSampleRateHz == 2000,
+                "switching from a raw file left simulation without a sampling rate");
         w.setSenderControlsLocked(true);
         require(!profile->isEnabled(), "profile editable during preparation/running/stopping");
         require(!child<QPushButton>(w, "v2Start")->isEnabled(), "second start allowed while busy");
@@ -329,7 +359,6 @@ void liveNdiStatus() {
     child<QSpinBox>(w, "v2ReceiverPort")->setValue(port);
     child<QSpinBox>(w, "v2TargetPort")->setValue(port);
     child<QSpinBox>(w, "v2CommandPort")->setValue(0);
-    child<QSpinBox>(w, "v2EpBytes")->setValue(512);
     if (!evidence.isEmpty()) {
         pages->setCurrentIndex(1);
         capture("receiver-default-empty.png");
@@ -404,6 +433,11 @@ void liveNdiStatus() {
                shown(1, 16, QStringLiteral("消融准备")) && shown(2, 16, QStringLiteral("消融中")) &&
                shown(3, 13, QStringLiteral("NaN"));
     }), "failed to display the transmitted status and handle-specific sheath states");
+    require(until([&] {
+        const auto ep = w.reportForExport()["receiver"].toObject()["display"].toObject()["ep"].toObject();
+        return ep["timed_replay"].toBool() && ep["total_samples"].isNull() &&
+               ep["sample_rate_hz"].toInt() == 2000 && ep["received_in_history"].toInteger() > 0;
+    }), "continuous simulation should export received samples with no predetermined total");
     auto *ablation = child<QComboBox>(w, "v2NdiStatus6");
     require(!mode->isEnabled() && ablation->isEnabled(), "live status controls locked incorrectly");
     // Real keyboard input changes the enum during acquisition.
@@ -763,7 +797,7 @@ void liveLifecycle() {
     child<QSpinBox>(w, "v2ReceiverPort")->setValue(port);
     child<QSpinBox>(w, "v2TargetPort")->setValue(port);
     child<QSpinBox>(w, "v2CommandPort")->setValue(0);
-    child<QSpinBox>(w, "v2EpBytes")->setValue(512);
+    child<QSpinBox>(w, "v2EpReplayRate")->setValue(18001);
     child<QSpinBox>(w, "v2Duration")->setValue(1);
     auto *receive = child<QPushButton>(w, "v2Receive");
     receive->click();
@@ -791,6 +825,14 @@ void liveLifecycle() {
                 return w.reportForExport()["joint_scope"].toObject()["eligible"].toBool();
             }),
             "same-window loopback joint scope was not established");
+    auto *wave = dynamic_cast<rt::ui::WaveView *>(child<QWidget>(w, "v2Waveform"));
+    require(wave, "EP waveform widget is missing");
+    const auto &samples = rt::ep::EcgTemplate;
+    require(wave->isTimedReplay() && wave->sampleRateHz() == 18001 && wave->sampleCount() > samples.size() &&
+                wave->millivoltsAt(1) == samples[1] &&
+                wave->millivoltsAt(samples.size()) == samples[0] &&
+                wave->millivoltsAt(samples.size() + 1) == samples[1],
+            "GUI loopback lost the sample clock or the template across frames and UDP fragments");
     int jointlyChecked = 0;
     for (const auto &row : w.reportForExport()["acceptance"].toArray()) {
         const auto r = row.toObject();
@@ -839,7 +881,8 @@ void liveLifecycle() {
     const auto first = w.reportForExport()["sender"].toObject();
     // 本轮在打开套接字前因容量检查失败，先前分配的端口应当仍可继续使用。
     child<QComboBox>(w, "v2NetworkProfile")->setCurrentIndex(0);
-    child<QSpinBox>(w, "v2EpBytes")->setValue(2097152);
+    child<QSpinBox>(w, "v2PathLimit")->setValue(1);
+    child<QSpinBox>(w, "v2EpReplayRate")->setValue(1000000);
     start->click();
     require(until([&] {
                 return start->isEnabled();
@@ -850,7 +893,8 @@ void liveLifecycle() {
                 !rejected["preflight"].toObject().value("feasible").toBool(true),
             "expected rejection before socket bind");
     child<QComboBox>(w, "v2NetworkProfile")->setCurrentIndex(1);
-    child<QSpinBox>(w, "v2EpBytes")->setValue(512);
+    child<QSpinBox>(w, "v2PathLimit")->setValue(0);
+    child<QSpinBox>(w, "v2EpReplayRate")->setValue(2000);
     start->click();
     tabs->setCurrentIndex(0);
     require(senderRefreshCalls() == 1, "returning to the sender page did not refresh it immediately");

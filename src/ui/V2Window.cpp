@@ -6,6 +6,7 @@
 #include "ui/MedicalBackdrop.h"
 #include "ui/NdiStatusPanel.h"
 #include "ui/WaveView.h"
+#include "sources/EpReplayChunk.h"
 #include "v2/Runner.h"
 #include "v2/Receiver.h"
 #include "v2/ReceiveLoop.h"
@@ -373,8 +374,7 @@ struct V2Window::Impl {
     QLineEdit *statusBody = nullptr;
     QSpinBox *port = nullptr;
     QSpinBox *commandPort = nullptr;
-    QSpinBox *epBytes = nullptr;
-    QSpinBox *epReplayRate = nullptr;
+    QSpinBox *epSourceRate = nullptr;
     QSpinBox *tools = nullptr;
     QSpinBox *ndiHandoffGuard = nullptr;
     QSpinBox *duration = nullptr;
@@ -636,11 +636,9 @@ QWidget *V2Window::createSendPage() {
     nr->addWidget(p_->ndiFile);
     nr->addWidget(ndiBrowse);
     right->addRow(QStringLiteral("NDI 回放（空为模拟）"), nr);
-    p_->epOn = new QCheckBox(QStringLiteral("启用电生理 · 每秒 50 帧"));
+    p_->epOn = new QCheckBox(QStringLiteral("启用电生理 · 每秒最多 50 帧"));
     p_->epOn->setChecked(true);
     right->addRow(p_->epOn);
-    p_->epBytes = spin(1, 2097152, 204800, "v2EpBytes");
-    right->addRow(QStringLiteral("模拟帧长（字节）"), p_->epBytes);
     p_->epFile = line({}, "v2EpReplay");
     p_->epFile->setToolTip(QStringLiteral("单通道波形文件：无文件头，小端 float32，每个采样值的单位为 mV。"));
     auto *epBrowse = new QPushButton(QStringLiteral("选择数据"));
@@ -648,11 +646,10 @@ QWidget *V2Window::createSendPage() {
     er->addWidget(p_->epFile);
     er->addWidget(epBrowse);
     right->addRow(QStringLiteral("电生理回放（空为模拟）"), er);
-    p_->epReplayRate = spin(0, 1000000, 2000, "v2EpReplayRate");
-    p_->epReplayRate->setSuffix(QStringLiteral(" Hz"));
-    p_->epReplayRate->setSpecialValueText(QStringLiteral("整帧字节回放"));
-    p_->epReplayRate->setToolTip(QStringLiteral("填写原始文件每秒的采样点数。设为 0 可使用旧版整帧字节回放。"));
-    right->addRow(QStringLiteral("文件采样率"), p_->epReplayRate);
+    p_->epSourceRate = spin(1, ep::MaxSampleRateHz, v2::Config{}.epSimulationSampleRateHz, "v2EpReplayRate");
+    p_->epSourceRate->setSuffix(QStringLiteral(" Hz"));
+    p_->epSourceRate->setToolTip(QStringLiteral("模拟时按此速率循环读取内置波形。回放时填写文件的采样率，设为 0 可整帧回放。"));
+    right->addRow(QStringLiteral("电生理采样率"), p_->epSourceRate);
     p_->overload = new QCheckBox(QStringLiteral("显式过载测试（容量不足仍运行，验收不放宽）"));
     right->addRow(p_->overload);
     p_->budget = new QLabel;
@@ -1007,7 +1004,7 @@ void V2Window::initializeControls() {
         QSettings().setValue("v2/networkMbps", p_->profile->currentData());
         updateBudget();
     });
-    for (auto *s : {p_->epBytes, p_->epReplayRate, p_->tools, p_->pathLimit})
+    for (auto *s : {p_->epSourceRate, p_->tools, p_->pathLimit})
         connect(s, &QSpinBox::valueChanged, this, [this] {
             updateBudget();
         });
@@ -1015,10 +1012,16 @@ void V2Window::initializeControls() {
         connect(s, &QCheckBox::toggled, this, [this] {
             updateBudget();
         });
-    for (auto *s : {p_->ndiFile, p_->epFile})
-        connect(s, &QLineEdit::textChanged, this, [this] {
-            updateBudget();
-        });
+    connect(p_->ndiFile, &QLineEdit::textChanged, this, &V2Window::updateBudget);
+    connect(p_->epFile, &QLineEdit::textChanged, this, [this](const QString &path) {
+        const bool replay = !path.trimmed().isEmpty();
+        const QSignalBlocker block(p_->epSourceRate);
+        if (!replay && p_->epSourceRate->value() == 0)
+            p_->epSourceRate->setValue(v2::Config{}.epSimulationSampleRateHz);
+        p_->epSourceRate->setMinimum(replay ? 0 : 1);
+        p_->epSourceRate->setSpecialValueText(replay ? QStringLiteral("整帧字节回放") : QString{});
+        updateBudget();
+    });
     connect(p_->start, &QPushButton::clicked, this, &V2Window::startSending);
     connect(p_->stop, &QPushButton::clicked, this, &V2Window::stopSending);
     connect(p_->receive, &QPushButton::clicked, this, &V2Window::toggleReceiver);
@@ -1068,7 +1071,6 @@ v2::Config V2Window::selectedConfig() const {
     c.allowedNackIp = c.targetIp;
     c.targetPort = static_cast<std::uint16_t>(p_->port->value());
     c.commandPort = static_cast<std::uint16_t>(p_->commandPort->value());
-    c.epBytes = static_cast<std::uint32_t>(p_->epBytes->value());
     c.ndiTools = static_cast<std::uint32_t>(p_->tools->value());
     c.initialNdiStatus = p_->ndiStatusPanel->status();
     c.ndiStatusEnabled = p_->ndiStatusPanel->sendsStatus();
@@ -1080,8 +1082,10 @@ v2::Config V2Window::selectedConfig() const {
     c.allowOversubscribed = p_->overload->isChecked();
     c.ndiReplayFile = p_->ndiFile->text().trimmed().toStdString();
     c.epReplayFile = p_->epFile->text().trimmed().toStdString();
-    if (!c.epReplayFile.empty())
-        c.epReplaySampleRateHz = static_cast<unsigned>(p_->epReplayRate->value());
+    if (c.epReplayFile.empty())
+        c.epSimulationSampleRateHz = static_cast<unsigned>(p_->epSourceRate->value());
+    else
+        c.epReplaySampleRateHz = static_cast<unsigned>(p_->epSourceRate->value());
     c.initialNdiId = p_->nextNdi;
     c.initialEpId = p_->nextEp;
     c.initialStatusSequence = p_->nextStatus;
@@ -1130,7 +1134,7 @@ void V2Window::updateBudget() {
                                  ? QFileInfo(p_->ndiFile->text()).size() : 0;
         const auto epSize = c.epEnabled && !c.epReplayFile.empty()
                                 ? QFileInfo(p_->epFile->text()).size() : 0;
-        const auto epPayload = epSize > 0 ? v2::epReplayPayloadBytes(c, epSize) : 0;
+        const auto epPayload = v2::epPayloadBytes(c, epSize);
         const auto ndiPayload =
             ndiSize > 0 && c.ndiStatusEnabled
                 ? v2::ndiPayloadBytes(static_cast<std::size_t>(ndiSize), c.initialNdiStatus)
@@ -1143,13 +1147,14 @@ void V2Window::updateBudget() {
                              "容量预检未通过：声明负载超过平均容量或 15/18 ms 最小串行化预算。");
         p_->budget->setText(
             QStringLiteral("所选 %1 Mbps；本机连接速率在启动时检测；有效预算 %2 Mbps。理论线路占用 "
-                           "%3%；NDI %4 字节 / 电生理 %5 字节；同相出线下限 %6 ms。\n%7 NDI "
+                           "%3%。NDI %4 字节，电生理每帧最多 %5 字节（%6 个 UDP 分片）。同相出线下限 %7 ms。\n%8 NDI "
                            "≤15ms、电生理 ≤18ms，附加抖动目标 <1ms 保持不变。")
                 .arg(c.linkMbps)
                 .arg(b.effectiveMbps)
                 .arg(b.utilization * 100, 0, 'f', 3)
                 .arg(b.ndiBytes)
                 .arg(b.epBytes)
+                .arg(b.epBytes ? fragmentCount(b.epBytes) : 0)
                 .arg(b.synchronousWireUs / 1000, 0, 'f', 3)
                 .arg(verdict));
     } catch (const std::exception &e) {
@@ -1325,7 +1330,7 @@ void V2Window::syncWaveControls() {
     if (timed != p_->timedWaveControls) {
         p_->timedWaveControls = timed;
         p_->epSampleRate->setEnabled(!timed);
-        p_->epSampleRate->setToolTip(timed ? QStringLiteral("本次回放采用发送端的文件采样率。")
+        p_->epSampleRate->setToolTip(timed ? QStringLiteral("采样率取自发送端的电生理数据帧。")
                                            : QStringLiteral("无采样率信息的单帧数据使用此设置。"));
         const QSignalBlocker block(p_->epTimeView);
         p_->epTimeView->setItemText(0, timed ? QStringLiteral("跟随最新") : QStringLiteral("整帧展开"));
@@ -1445,14 +1450,14 @@ std::uint64_t V2Window::applyReceiverView(const QJsonObject &view, unsigned obse
         if (ep["timed_replay"].toBool() && p_->wave->isTimedReplay()) {
             const auto rate = p_->wave->sampleRateHz();
             const auto position = p_->wave->historyFirstSample() + p_->wave->sampleCount();
-            const auto state = p_->wave->replayEndSeen() ? QStringLiteral("已到文件末尾")
-                               : stopped                 ? QStringLiteral("接收已停止")
+            const auto state = stopped                   ? QStringLiteral("接收已停止")
+                               : p_->wave->replayEndSeen() ? QStringLiteral("已收末块")
                                : ep["stale"].toBool()     ? QStringLiteral("等待后续采样")
-                                                         : QStringLiteral("回放中");
-            p_->epState->setText(QStringLiteral("%1 · %2 / %3 s")
-                                     .arg(state)
-                                     .arg(double(position) / rate, 0, 'f', 2)
-                                     .arg(double(p_->wave->totalSamples()) / rate, 0, 'f', 2));
+                                                         : QStringLiteral("接收中");
+            auto progress = QString::number(double(position) / rate, 'f', 2);
+            if (!p_->wave->isContinuousSimulation())
+                progress += QStringLiteral(" / %1").arg(double(p_->wave->totalSamples()) / rate, 0, 'f', 2);
+            p_->epState->setText(QStringLiteral("%1 · %2 s").arg(state, progress));
         } else if (ep.contains("frame_id")) {
             p_->epState->setText(QStringLiteral("帧 %1 · %2 字节 · %3")
                                      .arg(text(ep["frame_id"]), text(ep["bytes"]), freshness));
@@ -1622,7 +1627,9 @@ void V2Window::refreshReceiver(ui::WidgetFrameDrain drain, std::uint64_t drainWa
             ep["sample_count"] = static_cast<qint64>(p_->wave->sampleCount());
             if (p_->wave->isTimedReplay()) {
                 ep["timed_replay"] = true;
-                ep["total_samples"] = static_cast<qint64>(p_->wave->totalSamples());
+                ep["total_samples"] = p_->wave->isContinuousSimulation()
+                                          ? QJsonValue(QJsonValue::Null)
+                                          : QJsonValue(static_cast<qint64>(p_->wave->totalSamples()));
                 ep["history_start"] = static_cast<qint64>(p_->wave->historyFirstSample());
                 ep["received_in_history"] = static_cast<qint64>(p_->wave->receivedSampleCount());
                 ep["end_seen"] = p_->wave->replayEndSeen();

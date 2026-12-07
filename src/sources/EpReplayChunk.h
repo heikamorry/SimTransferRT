@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 
 namespace rt::ep {
 // Transport wrapper for one slice of a single-channel little-endian binary32 recording.
@@ -10,6 +11,8 @@ namespace rt::ep {
 inline constexpr std::array<std::uint8_t, 8> ReplayMagic{'S', 'R', 'T', 'E', 'P', 'F', '3', '2'};
 inline constexpr std::size_t ReplayHeaderBytes = 40;
 inline constexpr std::uint32_t MaxSampleRateHz = 1000000;
+// A continuous sampled stream has no declared end. firstSample still counts from zero.
+inline constexpr std::uint64_t OpenEndedSamples = std::numeric_limits<std::uint64_t>::max();
 
 enum class ChunkKind { Raw, Invalid, Timed };
 struct ReplayChunk {
@@ -17,7 +20,7 @@ struct ReplayChunk {
     std::uint32_t sampleRateHz = 0;
     std::size_t sampleCount = 0;
     const std::uint8_t *payload = nullptr;
-    bool isLast() const { return firstSample + sampleCount == totalSamples; }
+    bool isLast() const { return totalSamples != OpenEndedSamples && sampleCount == totalSamples - firstSample; }
 };
 
 inline std::uint64_t readReplayU64(const std::uint8_t *p) {

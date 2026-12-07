@@ -378,9 +378,10 @@ std::string report(const State &s) {
       << ",\"target_port\":" << s.config.targetPort << ",\"command_port\":" << s.config.commandPort
       << ",\"configured_observed_limit_mbps\":" << s.config.observedLinkMbps
       << ",\"path_limit_mbps\":" << s.config.pathLimitMbps << ",\"ndi_tools\":" << s.config.ndiTools
-      << ",\"ep_bytes\":" << s.config.epBytes << ",\"ndi_hz\":" << s.config.ndiHz
+      << ",\"ep_bytes\":" << s.capacity.epBytes << ",\"ndi_hz\":" << s.config.ndiHz
       << ",\"ep_hz\":" << s.config.epHz
       << ",\"ep_replay_sample_rate_hz\":" << s.config.epReplaySampleRateHz
+      << ",\"ep_sample_rate_hz\":" << s.config.epSampleRateHz()
       << ",\"ndi_enabled\":" << (s.config.ndiEnabled ? "true" : "false")
       << ",\"ndi_frame_status_enabled\":" << (s.config.ndiStatusEnabled ? "true" : "false")
       << ",\"ndi_status_format\":\"" << (s.config.ndiStatusEnabled ? "TS1" : "bare_bx") << '"'

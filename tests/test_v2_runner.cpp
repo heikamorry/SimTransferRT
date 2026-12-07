@@ -5,6 +5,7 @@
 #include "protocol/V2PacketCodec.h"
 #include "sources/AuroraCodec.h"
 #include "sources/EpReplayChunk.h"
+#include "sources/EpWaveformData.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -426,8 +427,8 @@ void timedEpReplay() {
     c.epReplayFile = path.u8string();
     c.epReplaySampleRateHz = 2000;
     c.durationUs = 196000; // EOF falls exactly on this boundary.
-    require(rt::v2::epReplayPayloadBytes(c, original.size()) == rt::ep::ReplayHeaderBytes + 160 &&
-                rt::v2::epReplayPayloadBytes(c, 4) == rt::ep::ReplayHeaderBytes + 4,
+    require(rt::v2::epPayloadBytes(c, original.size()) == rt::ep::ReplayHeaderBytes + 160 &&
+                rt::v2::epPayloadBytes(c, 4) == rt::ep::ReplayHeaderBytes + 4,
             "preflight measures the largest real chunk, including its header");
     auto capture = std::make_shared<Capture>();
     const auto playback = rt::v2::run(c, factory(capture));
@@ -499,6 +500,70 @@ void timedEpReplay() {
     capture = std::make_shared<Capture>();
     require(!rt::v2::run(c, factory(capture)).success && capture->packets.empty(),
             "incomplete f32 record should never reach the wire");
+}
+
+void sampledEpSimulation() {
+    rt::v2::Config c;
+    c.ndiEnabled = false;
+    // A 20-ms group has 400 or 401 points, crosses the template boundary and needs two UDP fragments.
+    c.epSimulationSampleRateHz = 20025;
+    c.durationUs = 55000;
+    auto capture = std::make_shared<Capture>();
+    const auto result = rt::v2::run(c, factory(capture));
+    require(result.success && result.reportJson.find("\"source_kind\":\"simulated_waveform\"") != std::string::npos,
+            "default sampled EP source was not used");
+    const std::array<unsigned, 3> counts{400, 401, 300};
+    std::size_t offset = 0, packetIndex = 0;
+    std::uint64_t stream = 0;
+    for (unsigned frame = 0; frame < counts.size(); ++frame) {
+        const auto length = rt::ep::ReplayHeaderBytes + counts[frame] * 4;
+        rt::Bytes bytes;
+        for (unsigned i = 0; i < rt::fragmentCount(length); ++i) {
+            require(packetIndex < capture->packets.size(), "missing simulated EP fragment");
+            const auto &packet = capture->packets[packetIndex++];
+            require(packet.frameId == frame + 1 && packet.frameLength == length &&
+                    packet.fragmentIndex == i && packet.fragmentCount == rt::fragmentCount(length),
+                    "invalid sampled EP frame boundaries");
+            bytes.insert(bytes.end(), packet.payload.begin(), packet.payload.end());
+        }
+        rt::ep::ReplayChunk chunk;
+        require(rt::ep::decodeReplayChunk(bytes, chunk) == rt::ep::ChunkKind::Timed &&
+                    chunk.sampleRateHz == c.epSimulationSampleRateHz && chunk.totalSamples == 1101 &&
+                    chunk.firstSample == offset && chunk.sampleCount == counts[frame] &&
+                    chunk.isLast() == (frame + 1 == counts.size()),
+                "sampled EP clock or duration metadata");
+        if (!stream)
+            stream = chunk.streamId;
+        require(chunk.streamId == stream, "simulation reset its stream between frames");
+        for (std::size_t i = 0; i < chunk.sampleCount; ++i, ++offset) {
+            std::uint32_t expected;
+            std::memcpy(&expected, &rt::ep::EcgTemplate[offset % rt::ep::EcgTemplate.size()], sizeof(expected));
+            require(rt::readLe32(chunk.payload + 4 * i) == expected,
+                    "simulated sample order or float32 encoding changed");
+        }
+    }
+    require(offset == 1101 && packetIndex == capture->packets.size(), "wrong number of samples or packets");
+
+    c.durationUs = 0;
+    c.epSimulationSampleRateHz = 25;
+    capture = std::make_shared<Capture>();
+    rt::v2::Session live(factory(capture));
+    live.start(c);
+    for (unsigned i = 0; i < 100; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(capture->mutex);
+            if (!capture->packets.empty())
+                break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    live.finish();
+    rt::ep::ReplayChunk first;
+    require(live.wait().success && !capture->packets.empty() &&
+                rt::ep::decodeReplayChunk(capture->packets.front().payload, first) == rt::ep::ChunkKind::Timed &&
+                first.streamId != stream && first.sampleRateHz == 25 && first.sampleCount == 1 &&
+                first.firstSample == 0 && first.totalSamples == rt::ep::OpenEndedSamples && !first.isLast(),
+            "unbounded low-rate simulation must start a new live stream with one sample per frame");
 }
 
 void fragmentTriggerReport() {
@@ -874,6 +939,7 @@ int main() {
         producerSessionRestart();
         frameHandoffReport();
         timedEpReplay();
+        sampledEpSimulation();
         fragmentTriggerReport();
         preserveIdsOnOpenFailure();
         failedReports();

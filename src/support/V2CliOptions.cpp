@@ -39,6 +39,7 @@ CliOptions parseV2Options(int argc, char **argv) {
     CliOptions o;
     std::optional<unsigned> profile;
     std::optional<unsigned> legacy;
+    std::optional<unsigned> epSampleRate;
     bool nackExplicit = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -92,9 +93,11 @@ CliOptions parseV2Options(int argc, char **argv) {
             o.config.observedLinkMbps = static_cast<unsigned>(number(value(), 1000000));
         else if (a == "--path-limit-mbps")
             o.config.pathLimitMbps = static_cast<unsigned>(number(value(), 1000000));
-        else if (a == "--ep-bytes")
+        else if (a == "--ep-bytes") {
             o.config.epBytes = static_cast<std::uint32_t>(number(value(), MaxFrameBytes));
-        else if (a == "--ndi-tools")
+            if (!o.config.epBytes)
+                throw std::invalid_argument("--ep-bytes requires a positive test payload size");
+        } else if (a == "--ndi-tools")
             o.config.ndiTools = static_cast<std::uint32_t>(number(value(), 255));
         else if (a == "--ndi-hz")
             o.config.ndiHz = static_cast<unsigned>(number(value(), 1000));
@@ -105,7 +108,7 @@ CliOptions parseV2Options(int argc, char **argv) {
         else if (a == "--ep-replay")
             o.config.epReplayFile = value();
         else if (a == "--ep-sample-rate")
-            o.config.epReplaySampleRateHz = static_cast<unsigned>(number(value(), 1000000));
+            epSampleRate = static_cast<unsigned>(number(value(), 1000000));
         else if (a == "--legacy-ndi-bx")
             o.config.ndiStatusEnabled = false;
         else if (a == "--no-ndi")
@@ -162,6 +165,17 @@ CliOptions parseV2Options(int argc, char **argv) {
     }
     if (profile && legacy && *profile != *legacy)
         throw std::invalid_argument("--network-profile conflicts with --link-mbps");
+    if (epSampleRate) {
+        if (!o.config.epReplayFile.empty())
+            o.config.epReplaySampleRateHz = *epSampleRate;
+        else {
+            if (!*epSampleRate)
+                throw std::invalid_argument("Zero EP sample rate requires an EP replay file");
+            if (o.config.epBytes)
+                throw std::invalid_argument("Choose --ep-sample-rate for waveform simulation or --ep-bytes for a fixed test payload");
+            o.config.epSimulationSampleRateHz = *epSampleRate;
+        }
+    }
     o.config.linkMbps = profile.value_or(legacy.value_or(1000));
     if (!nackExplicit)
         o.config.allowedNackIp = o.config.targetIp;
@@ -185,10 +199,12 @@ std::string v2CliHelp() {
            "  --link-mbps 100|1000|2500 (compatibility alias; conflicting values fail)\n"
            "  --target 127.0.0.1 --port 5650 --bind 127.0.0.1 --command-port 5500\n"
            "  --allowed-nack-ip 127.0.0.1 --allowed-nack-port 0\n"
-           "  --ep-bytes 204800 --ndi-tools 4 --ndi-hz 60 --ep-hz 50\n"
+           "  --ndi-tools 4 --ndi-hz 60 --ep-hz 50 (EP acquisition frames per second)\n"
+           "  --ep-bytes N (fixed-byte synthetic load for transport benchmarks)\n"
            "  --ndi-replay reply.bx --ep-replay frame.bin (default: simulated inputs)\n"
            "  --legacy-ndi-bx (send raw BX to a receiver without frame-status support)\n"
-           "  --ep-sample-rate Hz (1..1000000: play float32le file once; 0/default: repeat raw frame)\n"
+           "  --ep-sample-rate Hz (1..1000000; built-in cyclic waveform defaults to 2000 Hz)\n"
+           "  With --ep-replay: a positive rate plays the float32le file once; 0/default repeats a raw frame.\n"
            "  --no-ndi --no-ep --duration 600 --frames 0 (0=continuous)\n"
            "  --observed-link-mbps 0 --path-limit-mbps 0 (0=unknown, not measured)\n"
            "  --ndi-start-id 1 --ep-start-id 1 --status-start-seq 1\n"

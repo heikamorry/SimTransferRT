@@ -69,34 +69,41 @@ void validateConfig(const Config &c) {
             "--frames counts data samples; use --duration to bound a status-only run");//仅发送状态消息时，要让会话自动结束，需要指定 --duration
     if (!c.ndiHz || c.ndiHz > 1000 || !c.epHz || c.epHz > 1000)
         throw std::invalid_argument("source rate must be 1..1000 Hz");  //两种数据的采样帧率必须设定在0~1000之间
-    if (c.epReplaySampleRateHz > ep::MaxSampleRateHz)
-        throw std::invalid_argument("EP replay sample rate exceeds 1000000 Hz");    //ep回放采样帧率必须小于设定最大采样帧率(1000000Hz)
+    if (c.epReplaySampleRateHz > ep::MaxSampleRateHz || c.epSimulationSampleRateHz > ep::MaxSampleRateHz ||
+        (c.epEnabled && c.epReplayFile.empty() && !c.epBytes && !c.epSimulationSampleRateHz))
+        throw std::invalid_argument("Sampled EP requires a rate of 1..1000000 Hz");
     if (c.ndiTools > 255)
         throw std::invalid_argument(
             "BX tool record count must be 0..255; actual hardware capacity is separate");   //NDI工具必须少于255个
-    if (!c.epBytes || c.epBytes > rt::MaxFrameBytes)
-        throw std::invalid_argument("EP payload must be 1..2097152 bytes");     //ep每帧的负载必须在1~2097152之间
+    if (c.epBytes > rt::MaxFrameBytes)
+        throw std::invalid_argument("Explicit EP test payload exceeds 2097152 bytes");
     if (c.faultModule != 1 && c.faultModule != 2)
         throw std::invalid_argument("fault module must be 1 or 2");     //故障模拟必须挂载到NDI或EP上
 }
 
-//计算 EP 回放的最大单帧有效载荷
-std::size_t epReplayPayloadBytes(const Config &c, std::uint64_t fileBytes) {
-    if (!c.epEnabled || c.epReplayFile.empty())
+// 采样模式按最大点数组预检，末帧仍按实际采集的点数构帧。
+std::size_t epPayloadBytes(const Config &c, std::uint64_t fileBytes) {
+    if (!c.epEnabled)
         return 0;
-    if (!c.epReplaySampleRateHz) {
+    const auto rate = c.epSampleRateHz();
+    if (!rate) {
+        if (c.epReplayFile.empty())
+            return c.epBytes;
         if (fileBytes > MaxFrameBytes)
             throw std::invalid_argument("Raw EP replay exceeds the maximum frame size");
         return static_cast<std::size_t>(fileBytes);
     }
-    if (!fileBytes || fileBytes % 4)
-        throw std::invalid_argument("Timed EP replay requires a nonempty file of complete float32 samples");
-    if (!c.epHz || c.epReplaySampleRateHz > ep::MaxSampleRateHz)
-        throw std::invalid_argument("Invalid EP replay or transport rate");
-    const auto perFrame = (c.epReplaySampleRateHz + c.epHz - 1ULL) / c.epHz;
-    const auto chunkBytes = ep::ReplayHeaderBytes + 4 * std::min<std::uint64_t>(fileBytes / 4, perFrame);
+    if (!c.epHz || rate > ep::MaxSampleRateHz)
+        throw std::invalid_argument("Invalid EP sample or transport rate");
+    std::uint64_t perFrame = (rate + c.epHz - 1ULL) / c.epHz;
+    if (!c.epReplayFile.empty()) {
+        if (!fileBytes || fileBytes % 4)
+            throw std::invalid_argument("Timed EP replay requires a nonempty file of complete float32 samples");
+        perFrame = std::min(perFrame, fileBytes / 4);
+    }
+    const auto chunkBytes = ep::ReplayHeaderBytes + 4 * perFrame;
     if (chunkBytes > MaxFrameBytes)
-        throw std::invalid_argument("Timed EP replay chunk exceeds maximum frame size; increase EP frame rate");
+        throw std::invalid_argument("Sampled EP chunk exceeds maximum frame size; increase EP frame rate");
     return static_cast<std::size_t>(chunkBytes);
 }
 
@@ -111,7 +118,8 @@ Preflight preflight(const Config &c, std::size_t ndi, std::size_t ep, unsigned l
         p.ndiBytes = ndi ? ndi : (c.ndiStatusEnabled
             ? ndiPayloadBytes(simulatedBxSize, c.initialNdiStatus) : simulatedBxSize);
     }
-    p.epBytes = c.epEnabled ? (ep ? ep : c.epBytes) : 0;
+    if (c.epEnabled)
+        p.epBytes = !ep && c.epReplayFile.empty() ? epPayloadBytes(c, 0) : ep;
     const auto nw = p.ndiBytes ? wireBytes(p.ndiBytes) : 0;
     const auto ew = p.epBytes ? wireBytes(p.epBytes) : 0;
     p.ndiWireUs = double(nw) * 8 / p.effectiveMbps;
@@ -119,9 +127,18 @@ Preflight preflight(const Config &c, std::size_t ndi, std::size_t ep, unsigned l
     p.synchronousWireUs = p.ndiWireUs + p.epWireUs;
     // 仿真器每次周期状态发送 16 字节完整快照，其固定开销计入平均速率。
     // 外部触发的状态突发量只能在运行时观测。
-    const auto epFramesPerSecond = !c.epReplayFile.empty() && c.epReplaySampleRateHz
-                                       ? std::min(c.epReplaySampleRateHz, c.epHz) : c.epHz;
-    p.bitsPerSecond = double(nw) * 8 * c.ndiHz + double(ew) * 8 * epFramesPerSecond +
+    const auto epRate = c.epSampleRateHz();
+    const auto epFramesPerSecond = epRate ? std::min(epRate, c.epHz) : c.epHz;
+    auto epWirePerSecond = ew * epFramesPerSecond;
+    const auto largerGroups = epRate % epFramesPerSecond;
+    if (c.epEnabled && c.epReplayFile.empty() && largerGroups) {
+        // A single extra float can require an extra UDP fragment. Charge it only for the
+        // groups that actually carry it; use the largest group above for deadline screening.
+        const auto shorterBytes = ep::ReplayHeaderBytes + 4 * (epRate / epFramesPerSecond);
+        if (p.epBytes == shorterBytes + 4)
+            epWirePerSecond = wireBytes(shorterBytes) * (epFramesPerSecond - largerGroups) + ew * largerGroups;
+    }
+    p.bitsPerSecond = double(nw) * 8 * c.ndiHz + double(epWirePerSecond) * 8 +
                       (c.statusIntervalUs ? 110.0 * 8 * 1000000 / c.statusIntervalUs : 0);
     p.utilization = p.bitsPerSecond / (p.effectiveMbps * 1000000.0);
     p.feasible = p.utilization <= 1.0 && p.ndiWireUs <= 15000 && p.epWireUs <= 18000 &&

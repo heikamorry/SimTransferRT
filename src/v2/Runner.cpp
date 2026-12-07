@@ -6,6 +6,7 @@
 #include "sources/AuroraSource.h"
 #include "sources/EpTestPattern.h"
 #include "sources/EpReplayChunk.h"
+#include "sources/EpWaveformData.h"
 #include "core/SamplingClock.h"
 #include "protocol/PacketCodec.h"
 #include <algorithm>
@@ -230,30 +231,47 @@ Bytes readFile(const std::string &path, std::size_t max) {
     return b;
 }
 
-// Read one due group at a time. The file cursor advances independently of host scheduling slots.
-class TimedEpReplay {
+// Floor(ticks * rate / frequency) without overflowing on very long requested runs.
+std::uint64_t scheduledSamples(std::uint64_t ticks, unsigned frequency, unsigned rate) {
+    const auto whole = ticks / frequency;
+    const auto tail = (ticks % frequency) * rate / frequency;
+    if (whole > (ep::OpenEndedSamples - tail) / rate)
+        return ep::OpenEndedSamples;
+    return whole * rate + tail;
+}
+
+// File replay and simulation share the same sample clock, chunk format and monotonic sample index.
+class TimedEpSource {
   public:
-    TimedEpReplay(const Config &c, std::uint64_t startUs)
-        : input_(std::filesystem::u8path(c.epReplayFile), std::ios::binary | std::ios::ate),
-          rate_(c.epReplaySampleRateHz), frameRate_(std::min(rate_, c.epHz)),
+    TimedEpSource(const Config &c, std::uint64_t startUs)
+        : rate_(c.epSampleRateHz()), frameRate_(std::min(rate_, c.epHz)),
           timeRemainder_(rate_ - 1), dueUs_(startUs) {
-        if (!input_)
-            throw std::runtime_error("Cannot open timed EP replay file: " + c.epReplayFile);
-        const auto length = input_.tellg();
-        if (length <= 0)
-            throw std::runtime_error("Timed EP replay file is empty or unreadable");
-        maxPayloadBytes = epReplayPayloadBytes(c, static_cast<std::uint64_t>(length));
-        total_ = static_cast<std::uint64_t>(length) / 4;
+        if (!c.epReplayFile.empty()) {
+            input_.open(std::filesystem::u8path(c.epReplayFile), std::ios::binary | std::ios::ate);
+            if (!input_)
+                throw std::runtime_error("Cannot open timed EP replay file: " + c.epReplayFile);
+            const auto length = input_.tellg();
+            if (length <= 0)
+                throw std::runtime_error("Timed EP replay file is empty or unreadable");
+            maxPayloadBytes = epPayloadBytes(c, static_cast<std::uint64_t>(length));
+            total_ = static_cast<std::uint64_t>(length) / 4;
+            input_.seekg(0);
+        } else {
+            maxPayloadBytes = epPayloadBytes(c, 0);
+            total_ = ep::OpenEndedSamples;
+        }
         limit_ = total_;
         if (c.durationUs) {
             const auto availableUs = c.durationUs > c.epPhaseUs ? c.durationUs - c.epPhaseUs : 0;
-            // Limit by sampled time, not by host wake latency. A chunk due exactly at the end
-            // is part of the requested recording, including a short final fraction of a frame.
-            const auto seconds = availableUs / 1000000;
-            if (seconds <= total_ / rate_)
-                limit_ = std::min(total_, seconds * rate_ + (availableUs % 1000000) * rate_ / 1000000);
+            limit_ = std::min(limit_, scheduledSamples(availableUs, 1000000, rate_));
         }
-        input_.seekg(0);
+        if (c.frameLimit)
+            limit_ = std::min(limit_, scheduledSamples(c.frameLimit, frameRate_, rate_));
+        if (!input_.is_open()) {
+            // A bounded simulation describes exactly the samples it will generate. A file
+            // keeps its original length even if the user requests only its first few frames.
+            total_ = limit_;
+        }
         static std::atomic<std::uint64_t> ids{[] {
             std::random_device rng;
             return (std::uint64_t(rng()) << 32) ^ rng() ^ rt::monotonicUs();
@@ -271,9 +289,21 @@ class TimedEpReplay {
 
     Bytes readDue(std::uint64_t now) {
         auto bytes = ep::makeReplayChunk(stream_, rate_, total_, first_, count_);
-        if (!input_.read(reinterpret_cast<char *>(bytes.data() + ep::ReplayHeaderBytes),
-                         static_cast<std::streamsize>(count_ * 4)))
-            throw std::runtime_error("Incomplete float32 EP replay data");
+        auto *samples = bytes.data() + ep::ReplayHeaderBytes;
+        if (input_.is_open()) {
+            if (!input_.read(reinterpret_cast<char *>(samples), static_cast<std::streamsize>(count_ * 4)))
+                throw std::runtime_error("Incomplete float32 EP replay data");
+        } else {
+            static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+            auto phase = static_cast<std::size_t>(first_ % ep::EcgTemplate.size());
+            for (std::size_t i = 0; i < count_; ++i) {
+                std::uint32_t bits;
+                std::memcpy(&bits, &ep::EcgTemplate[phase], sizeof(bits));
+                writeLe32(samples + i * 4, bits);
+                if (++phase == ep::EcgTemplate.size())
+                    phase = 0;
+            }
+        }
         first_ += count_;
         if (!finished()) {
             // Normal wake jitter keeps the original clock. After a stall resume from the last
@@ -369,9 +399,9 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
         const auto file = id == 1 ? c.ndiReplayFile : c.epReplayFile;
         Bytes replay;
         Bytes ep;
-        std::optional<TimedEpReplay> timed;
-        if (id == EpModule && !file.empty() && c.epReplaySampleRateHz) {
-            stats.kind = "timed_replay";
+        std::optional<TimedEpSource> timed;
+        if (id == EpModule && c.epSampleRateHz()) {
+            stats.kind = file.empty() ? "simulated_waveform" : "timed_replay";
             timed.emplace(c, origin + c.epPhaseUs);
         } else if (!file.empty()) {
             stats.kind = "replay";
@@ -393,7 +423,7 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
             stats.actualDeviceHz = stats.kind == "device" ? ndi->actualHz() : 0;
             stats.counterHz = ndi->counterHz();
         }
-        if (id == 2 && file.empty()) {
+        if (id == EpModule && file.empty() && !timed) {
             ep.resize(c.epBytes);
             for (std::size_t j = 0; j < ep.size(); ++j)
                 ep[j] = simulatedEpByte(j);
@@ -410,7 +440,7 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
         std::optional<StaticEpPayload> epTemplate;
         if (id == EpModule && !timed)
             epTemplate.emplace(replay.empty() ? std::move(ep) : std::move(replay));
-        const auto hz = id == 1 ? c.ndiHz : (timed ? std::min(c.epHz, c.epReplaySampleRateHz) : c.epHz);
+        const auto hz = id == 1 ? c.ndiHz : (timed ? std::min(c.epHz, c.epSampleRateHz()) : c.epHz);
         const auto phase = id == 1 ? c.ndiPhaseUs : c.epPhaseUs;
         ProducerWait sampleWait(producerStop, stats.wait, hz, ProducerWait::Timer::Automatic,
                                 c.sampleLeadCapUs);
@@ -681,7 +711,7 @@ void Session::Impl::execute(Config c) {
         std::size_t knownNdiBytes = fileBytes(c.ndiReplayFile);
         if (c.ndiEnabled && c.ndiStatusEnabled && knownNdiBytes)
             knownNdiBytes = ndiPayloadBytes(knownNdiBytes, c.initialNdiStatus);
-        std::size_t knownEpBytes = epReplayPayloadBytes(c, fileBytes(c.epReplayFile));
+        std::size_t knownEpBytes = epPayloadBytes(c, fileBytes(c.epReplayFile));
         local.capacity = preflight(c, knownNdiBytes, knownEpBytes, local.link.mbps);
         if (!local.capacity.feasible && !c.allowOversubscribed)
             throw std::runtime_error(local.capacity.reason);
@@ -739,7 +769,7 @@ void Session::Impl::execute(Config c) {
         std::uint64_t nextStatus = c.statusIntervalUs ? local.startedUs : UINT64_MAX;
         std::uint64_t drainStart = 0;
         constexpr std::uint64_t drainLimitUs = 2000000;
-        const bool timedEp = c.epEnabled && !c.epReplayFile.empty() && c.epReplaySampleRateHz;
+        const bool timedEp = c.epEnabled && c.epSampleRateHz();
         auto stopAt = c.durationUs && !timedEp ? local.startedUs + c.durationUs + drainLimitUs : UINT64_MAX;
         bool finishing = false;
         constexpr unsigned maxDispatchesPerPoll = 8;

@@ -617,7 +617,7 @@ QJsonObject runLoopback(rt::V2Window &window, int port, int seconds) {
     control<QSpinBox>(window, "v2Duration")->setValue(seconds);
     const auto cfg = window.selectedConfig();
     check(cfg.ndiEnabled && cfg.epEnabled && cfg.ndiHz == 60 && cfg.epHz == 50 &&
-              cfg.epBytes == 204800 && cfg.linkMbps == 1000,
+              !cfg.epBytes && cfg.epSimulationSampleRateHz == 2000 && cfg.linkMbps == 1000,
           "unexpected loopback test configuration");
     window.show();
     driver.startReceiver();
@@ -717,7 +717,8 @@ QJsonObject run(rt::V2Window &window, const QString &role, int port, int jointBl
                               {"ndiHz", static_cast<int>(config.ndiHz)},
                               {"ndiTools", static_cast<int>(config.ndiTools)},
                               {"epHz", static_cast<int>(config.epHz)},
-                              {"epBytes", static_cast<int>(config.epBytes)}};
+                              {"epBytes", static_cast<int>(rt::v2::epPayloadBytes(config, 0))},
+                              {"epSampleRateHz", static_cast<int>(config.epSimulationSampleRateHz)}};
     const bool sender = role != "receiver";
     const bool receiver = role != "sender";
     const bool joint = sender && receiver;

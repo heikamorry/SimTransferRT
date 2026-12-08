@@ -93,24 +93,30 @@ void Ledger::add(const PreparedFrame &p) {
     stampSum += p.timestampUs; // 累加随 DATA 报文发送的协议时间戳。
 }
 
-// 先保存配置，再按配置和实时链路速率计算初始发送预算，并设置 STATUS 的起始序号。
+// config_ 从按值传入的 c 移动构造，随后用于初始化 rate_ 和 nextStatus_。
+// rate_ 从配置档位及非零的观测速率、路径限速和实时链路速率中取最小值，单位为 Mbps。
+// nextStatus_ 是第一条入队 STATUS 的序号，之后每接纳一条 STATUS 就递增一次。
 Engine::Engine(Config c, unsigned liveLinkMbps)
     : config_(std::move(c)), rate_(effectiveMbps(config_, liveLinkMbps)),
       nextStatus_(config_.initialStatusSequence) {
-    validateConfig(config_); // 配置无效时抛出异常，中止构造。
-    worst_.reserve(MaxPacketEvents); // 为延迟评分较高的报文事件预留容量。
-    initialDeadlineEvents_.reserve(32); // 为首发超期最严重的帧预留记录容量。
+    validateConfig(config_); // 检查链路档位、端口和采样频率等配置，无效时抛出异常并中止构造。
 
-    // 启用交接跟踪时，为 NDI 和 EP 各预留 32 条首片等待记录。
+    // reserve 提前分配诊断记录的空间，实际记录在引擎运行时插入。
+    // worst记录的是单个报文的延迟，intialDeadlineEvents_记录的是整帧首发超期
+    worst_.reserve(MaxPacketEvents); // 延迟评分较高的报文事件。
+    initialDeadlineEvents_.reserve(32); // 首发超期时长最大的帧事件。
+
+    // 启用交接跟踪时，为 NDI 和 EP 各预留 32 条从帧就绪到首片尝试发送的记录。
     if (config_.handoffTrace)
         for (auto &events : worstFirstDispatch_)
             events.reserve(32);
     if (config_.fragmentTrace) {
-        // 为每个模块实际创建一个首发跨度直方图，便于按模块下标更新。
+        // resize 为 NDI 和 EP 各创建一个直方图，统计首片尝试发送到末片结算的耗时。
         fragmentSpanHistograms_.resize(caches_.size());
-        // 为全局发包间隔超限的报文对预留明细容量。
+        // 为全局发包间隔偏差超限的相邻报文对预留明细空间。
         globalGapViolationPairs_.reserve(MaxGlobalGapViolationPairs);
-        // 每条明细最多关联一帧 EP 数据，按同一上限预留帧记录容量。
+        // 若报文对的前一包是 EP 首发分片，明细可引用该分片所属的帧。
+        // 每对最多关联一帧，沿用报文对的容量上限。
         gapPreviousEpFrames_.reserve(MaxGlobalGapViolationPairs);
     }
 }
@@ -149,15 +155,19 @@ void Engine::cancel(Slot &s, bool stopping) {
 }
 
 void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
+    // 校验帧指针、编码负载和模块号，并核对分片数是否与原始负载长度相符。
     if (!p || !p->payload || (p->moduleId != 1 && p->moduleId != 2) ||
         p->payload->packets.size() != rt::fragmentCount(p->payload->byteSize))
         throw std::invalid_argument("invalid prepared V2 frame");
+
+    // NDI 和 EP 的模块号为 1 和 2，分别对应缓存下标 0 和 1。
     const auto id = p->moduleId - 1;
     auto &cache = caches_[id];
-    // 每个模块只缓存最近接纳的四帧。淘汰帧时也从全局补发队列撤去对它的请求，避免补发已经失效的分片。
+    // 每个模块最多缓存四帧。缓存已满时，先按淘汰规则收尾队首旧帧。
     if (cache.size() == 4) {
         auto old = cache.front();
         cancel(*old, false);
+        // 按帧槽匹配旧帧的补发任务。remove_if 将保留项前移，erase 删除余下的尾部区间。
         retries_.erase(std::remove_if(retries_.begin(), retries_.end(),
                                       [&](const Retry &r) {
                                           return r.slot == old;
@@ -165,8 +175,12 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
                        retries_.end());
         cache.pop_front();
     }
+
+    // 为新帧创建独立的发送状态，并将预备帧的共享指针移入帧槽。
     auto slot = std::make_shared<Slot>();
     slot->p = std::move(p);
+
+    // 分片跟踪先保存采样、就绪和交接的时间，之后逐片记录首发时序。
     if (config_.fragmentTrace) {
         slot->fragmentTrace = std::make_shared<FragmentSpan>();
         auto &span = *slot->fragmentTrace;
@@ -176,8 +190,11 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
         span.readyUs = slot->p->readyUs;
         span.enqueuedUs = handoff.enqueuedUs;
         span.dequeuedUs = handoff.dequeuedUs;
+        // 按分片数预留记录空间，首发尝试结算时再逐条写入。
         span.fragments.reserve(slot->p->payload->packets.size());
     }
+
+    // 交接跟踪保存接纳时的调度情况，用于分析从帧就绪到首片尝试发送的等待。
     if (config_.handoffTrace) {
         slot->firstDispatch = std::make_unique<FirstDispatchEvent>();
         auto &event = *slot->firstDispatch;
@@ -186,16 +203,20 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
         event.sampleUs = slot->p->sampleUs;
         event.readyUs = slot->p->readyUs;
         event.handoff = std::move(handoff);
+        // 将限速节拍刻度向上取整为微秒，得到当时允许下次发包的时刻。
         event.admissionPacingDueUs = (allowedTick_ + rate_ - 1) / rate_;
+        // 保存最近一次已结算的调度和累计计数，后续可计算首片尝试前穿插的调度次数。
         event.previousAtSubmit = previousDispatch_;
         slot->countsAtSubmit = dispatchCounts_;
-        // 调度器只在每个模块最老的未完成帧之间选择。在插入新帧之前记录这两个候选者，
-        // 供稍后还原其竞争情况。
+
+        // 新帧入缓存前，每个模块取最早的首发未结算帧或仍有注入重复包待发的帧。
+        // 保存当时的队首候选，供后续分析新帧等待期间的调度竞争。
         for (std::size_t i = 0; i < caches_.size(); ++i) {
             for (const auto &candidate : caches_[i]) {
                 if (candidate->finalized && !candidate->duplicatePending)
                     continue;
                 const auto &frame = *candidate->p;
+                // 截止时刻从实际采样起算，剩余片数按尚未结算的首发分片统计。
                 event.headsAtSubmit[i] = {frame.moduleId,
                                           frame.frameId,
                                           frame.sampleUs +
@@ -207,6 +228,8 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
             }
         }
     }
+
+    // 新槽排到本模块缓存尾部，累计接纳帧数并更新历史缓存峰值。
     cache.push_back(slot);
     ++stats_[id].accepted;
     stats_[id].cacheHighWater = std::max<std::uint64_t>(stats_[id].cacheHighWater, cache.size());

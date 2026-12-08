@@ -84,6 +84,7 @@ DataStamp makeDataStamp(const std::vector<Datagram> &packets, std::uint32_t fram
     // 所以满片共用一个修正量。短尾片的 CRC 覆盖长度不同，需要单独计算。
     if (packets.empty())
         throw ProtocolError("empty V2 DATA template");
+    //算一次 CRC32 修正量，让同一帧的等长分片都能复用它
     const auto delta = [&](Datagram d) {
         stampIdentity(d, frameId, timestampUs);
         return readLe32(d.bytes.data() + d.size - 4) ^ crc32(d.bytes.data(), d.size - 4);

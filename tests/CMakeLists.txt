@@ -9,7 +9,7 @@ endforeach()
 
 if(SIM_WITH_ASIO)
     add_executable(SimRtAsioTransportTests test_asio_transport.cpp)
-    target_link_libraries(SimRtAsioTransportTests PRIVATE sim_rt_asio)
+    target_link_libraries(SimRtAsioTransportTests PRIVATE sim_rt_asio sim_rt_v2)
     set_target_properties(SimRtAsioTransportTests PROPERTIES AUTOMOC OFF AUTORCC OFF)
     add_test(NAME rt_asio_transport COMMAND SimRtAsioTransportTests)
     set_tests_properties(rt_asio_transport PROPERTIES TIMEOUT 30)

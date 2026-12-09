@@ -291,17 +291,46 @@ Bytes encodeBx(const Reply &r) {
     return b;
 }
 
+std::optional<std::array<double, 4>>
+quaternionFromPosition(const std::array<float, 3> &positionMm) noexcept {
+    const double x = positionMm[0], y = positionMm[1], z = positionMm[2];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+        return std::nullopt;
+    const double transverse = std::hypot(x, y);
+    const double length = std::hypot(transverse, z);
+    constexpr double minRadiusMm = 1e-9;
+    if (length < minRadiusMm)
+        return std::nullopt;
+    if (transverse == 0) {
+        if (z > 0)
+            return std::array<double, 4>{1, 0, 0, 0};
+        return std::array<double, 4>{0, 1, 0, 0}; // 正对 -Z 时约定绕 +X 转 180°。
+    }
+
+    // 将 (1 + u_z, -u_y, u_x, 0) 同乘向量长度，得到 (length + z, -y, x, 0)。
+    // 靠近 -Z 时用 (x² + y²) / (length - z) 计算同一标量，避免相消。
+    const double w = z < 0 ? transverse * transverse / (length - z) : length + z;
+    const double norm = std::hypot(w, transverse);
+    return std::array<double, 4>{w / norm, -y / norm, x / norm, 0};
+}
+
 Bytes generateSample(std::size_t count, std::uint32_t sourceFrame) {
     if (count > 255)
         throw ProtocolError("Aurora simulated handle count exceeds 255");
     Reply r;
     r.tools.reserve(count);
+    const float y = float(std::sin(double(sourceFrame % 3200) * 0.01));
     for (std::size_t i = 0; i < count; ++i) {
         Tool t;
         t.handle = std::uint8_t(i + 1);
-        t.status = HandleStatus::Valid;
-        t.quaternion = {1, 0, 0, 0};
-        t.positionMm = {float(i), float(std::sin(double(sourceFrame % 3200) * 0.01)), 100.0f};
+        t.positionMm = {float(i), y, 100.0f};
+        if (const auto q = quaternionFromPosition(t.positionMm)) {
+            t.status = HandleStatus::Valid;
+            for (std::size_t k = 0; k < q->size(); ++k)
+                t.quaternion[k] = static_cast<float>((*q)[k]);
+        } else {
+            t.status = HandleStatus::Missing; // BX 仅发送端口状态和设备帧号，不发布无效变换。
+        }
         t.quality = 0.1f;
         t.portStatus = 0x31;
         t.frameNumber = sourceFrame;

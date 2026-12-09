@@ -3,6 +3,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <optional>
 
 namespace rt::aurora {
 constexpr std::size_t MaxBxReplyBytes = 16384;
@@ -66,6 +67,10 @@ inline Reply decodeBx(const Bytes &b) {
 }
 
 Bytes encodeBx(const Reply &);
+// 计算将局部 +Z 轴旋转到从原点指向该全局毫米坐标的方向所需的单位四元数，按 WXYZ 排列。
+// 非有限坐标或长度小于 1e-9 mm 的向量没有可用姿态。
+std::optional<std::array<double, 4>>
+quaternionFromPosition(const std::array<float, 3> &positionMm) noexcept;
 Bytes generateSample(std::size_t toolCount, std::uint32_t sourceFrame);
 std::string asciiCommand(const std::string &command, const std::string &parameters = {});
 std::string decodeAsciiReply(const Bytes &); // 校验末尾回车及 CRC16，返回去掉校验字段和终止符的正文。

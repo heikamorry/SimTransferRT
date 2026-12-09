@@ -76,7 +76,9 @@ cmake --install build\windows-release --prefix dist\model-preview
 
 ### Windows x64 Release
 
-[V0.3.3 发布说明](docs/RELEASE_0.3.3.md) · [下载安装向导](https://github.com/heikamorry/SimTransferRT/releases/tag/v0.3.3)
+当前源码版本为 **v0.3.4**。NDI 模拟器在每次采样时，根据各工具的全局 XYZ 独立计算径向四元数。接收端可在 NDI 工具表中按 Handle 查看位置和 WXYZ。
+
+上一版的 [v0.3.3 发布说明](docs/RELEASE_0.3.3.md) 和 [v0.3.3 安装包](https://github.com/heikamorry/SimTransferRT/releases/tag/v0.3.3) 仍可查阅。
 
 在配好上述依赖的 x64 Windows 构建机上安装 Python 3.11 或更新版本及 .NET SDK 9 或更新版本，运行：
 

@@ -1,13 +1,17 @@
+#include "core/SamplingClock.h"
 #include "network/AsioUdpTransport.h"
 #include "network/AsioOperationStorage.h"
 #include "network/AsioReceiverSocket.h"
 #include "network/IUdpTransport.h"
+#include "v2/Receiver.h"
+#include "v2/Runner.h"
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/udp.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <thread>
@@ -235,21 +239,35 @@ void feedback() {
             "feedback payload and source");
 }
 
-void oversizedReceiverDatagram() {
+// 接收套接字绑定临时端口。用反馈报文的源端口确定目标，避免先申请再释放端口的竞争。
+std::uint16_t receiverPort(rt::AsioReceiverSocket &receiver) {
     auto peer = rt::makeAsioUdpTransport(false);
     peer->open(config(0, 1));
-    rt::AsioReceiverSocket receiver(0x7f000001, 0);
-
-    // 接收端绑定系统分配的临时端口，先发反馈，由其实际源端口确定后续测试报文的目的端口。
     rt::Datagram probe;
     probe.size = 1;
     require(receiver.sendFeedback(probe, 0x7f000001, peer->localPort()), "receiver probe");
-    const auto receiverPort = readOne(*peer).sourcePort;
+    return readOne(*peer).sourcePort;
+}
 
+int readPacket(rt::AsioReceiverSocket &receiver,
+               std::array<std::uint8_t, rt::MaxDatagram + 1> &buffer,
+               std::uint32_t &sourceIp, std::uint16_t &sourcePort) {
+    const auto deadline = rt::monotonicUs() + 5000000;
+    do {
+        const auto size = receiver.read(buffer.data(), buffer.size(), sourceIp, sourcePort);
+        if (size >= 0)
+            return size;
+        receiver.waitReadable(deadline);
+    } while (rt::monotonicUs() < deadline);
+    throw std::runtime_error("receiver datagram not received");
+}
+
+void oversizedReceiverDatagram() {
+    rt::AsioReceiverSocket receiver(0x7f000001, 0);
     boost::asio::io_context context;
     boost::asio::ip::udp::socket source(context, boost::asio::ip::udp::v4());
     const boost::asio::ip::udp::endpoint target(boost::asio::ip::address_v4::loopback(),
-                                                receiverPort);
+                                                receiverPort(receiver));
     const std::vector<std::uint8_t> oversized(4096, 0x5a);
     source.send_to(boost::asio::buffer(oversized), target);
     const std::vector<std::uint8_t> normal{1, 2, 3};
@@ -258,22 +276,67 @@ void oversizedReceiverDatagram() {
     std::array<std::uint8_t, rt::MaxDatagram + 1> buffer{};
     std::uint32_t sourceIp = 0;
     std::uint16_t sourcePort = 0;
-    auto read = [&] {
-        for (int i = 0; i < 5000; ++i) {
-            const auto size = receiver.read(buffer.data(), buffer.size(), sourceIp, sourcePort);
-            if (size >= 0)
-                return size;
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
-        }
-        throw std::runtime_error("receiver datagram not received");
-    };
-    require(read() > static_cast<int>(rt::MaxDatagram),
+    require(readPacket(receiver, buffer, sourceIp, sourcePort) > static_cast<int>(rt::MaxDatagram),
             "oversized input must remain oversized for protocol rejection");
     require(sourceIp == 0x7f000001 && sourcePort == source.local_endpoint().port(),
             "oversized datagram source preserved");
-    require(read() == static_cast<int>(normal.size()) &&
+    require(readPacket(receiver, buffer, sourceIp, sourcePort) == static_cast<int>(normal.size()) &&
                 std::equal(normal.begin(), normal.end(), buffer.begin()),
             "normal receiving must continue after an oversized datagram");
+}
+
+void radialPoseLoopback() {
+    rt::AsioReceiverSocket socket(0x7f000001, 0);
+    rt::v2::Config settings;
+    settings.targetPort = receiverPort(socket);
+    settings.commandPort = 0;
+    settings.epEnabled = false;
+    settings.ndiTools = 40; // 40 条 Valid 工具记录使每帧 BX 跨越两个 V2 分片。
+    settings.frameLimit = 2;
+    rt::v2::Session session([] { return rt::makeAsioUdpTransport(true); });
+    session.start(settings);
+    const auto result = session.wait();
+    require(result.success, result.error.c_str());
+
+    rt::v2::Receiver receiver(true, rt::monotonicUs);
+    std::array<std::uint8_t, rt::MaxDatagram + 1> buffer{};
+    std::uint32_t sourceIp = 0;
+    std::uint16_t sourcePort = 0;
+    for (unsigned sample = 0; sample < settings.frameLimit; ++sample) {
+        for (unsigned fragment = 0; fragment < 2; ++fragment) {
+            const auto size = readPacket(socket, buffer, sourceIp, sourcePort);
+            receiver.receive(buffer.data(), size, rt::monotonicUs());
+        }
+        const auto received = receiver.snapshot(rt::monotonicUs());
+        const auto &frame = received.latest[0].frame;
+        require(received.invalidPackets == 0 && received.modules[0].businessErrors == 0 &&
+                    received.modules[0].consumed == sample + 1 && frame &&
+                    frame->frameId == settings.initialNdiId + sample && frame->fragmentCount() == 2,
+                "expected a CRC-verified, reassembled NDI frame");
+
+        const auto sourceCounter = sample * 8;
+        const auto bx = rt::aurora::generateSample(settings.ndiTools, sourceCounter);
+        require(frame->bytes.size() == received.ndiBxOffset + bx.size() &&
+                    std::equal(bx.begin(), bx.end(), frame->bytes.begin() + received.ndiBxOffset),
+                "receiver BX differs from the simulated source bytes");
+        require(received.ndi.tools.size() == settings.ndiTools, "lost handles on loopback");
+        for (unsigned i = 0; i < settings.ndiTools; ++i) {
+            const auto &tool = received.ndi.tools[i];
+            const double x = i, y = std::sin(sourceCounter * 0.01), z = 100.0;
+            require(tool.handle == i + 1 && tool.status == rt::aurora::HandleStatus::Valid &&
+                        tool.frameNumber == sourceCounter && tool.positionMm[0] == x &&
+                        std::abs(tool.positionMm[1] - y) < 1e-6 && tool.positionMm[2] == z,
+                    "received handle, sample counter and XYZ must identify the same tool");
+            // 模拟轨迹始终在正 Z 半空间，独立用 normalize(|P| + z, -y, x, 0) 核对四个分量。
+            const double w = std::hypot(x, y, z) + z;
+            const double norm = std::hypot(w, x, y);
+            const auto &q = tool.quaternion;
+            require(std::abs(q[0] - w / norm) < 1e-6 && std::abs(q[1] + y / norm) < 1e-6 &&
+                        std::abs(q[2] - x / norm) < 1e-6 && std::abs(q[3]) < 1e-6,
+                    "loopback WXYZ must point along this handle's current radial direction");
+        }
+    }
+    std::cout << "NDI radial poses verified on loopback: 2 samples, 40 handles, 4 DATA fragments\n";
 }
 } // 匿名命名空间结束
 
@@ -290,6 +353,7 @@ int main(int argc, char **argv) {
         exclusiveBind();
         feedback();
         oversizedReceiverDatagram();
+        radialPoseLoopback();
         std::cout << "Asio transport sync, async, backpressure and cancellation passed\n";
         return 0;
     } catch (const std::exception &error) {

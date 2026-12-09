@@ -266,6 +266,37 @@ void ndiEditorSources() {
             "clearing replay did not restore the actual simulation handles");
 }
 
+// 按表格中实际收到的设备帧号重建发送样本，核对经过 UDP 和 GUI 线程交接后的每一行。
+void checkSimulatedToolRows(const QTableWidget &grid, int toolCount) {
+    require(grid.rowCount() == toolCount && toolCount >= 3 && grid.item(0, 6),
+            "receiver table lost a simulated tool or its source frame");
+    bool frameOk = false;
+    const auto frame = grid.item(0, 6)->text().toUInt(&frameOk);
+    require(frameOk, "receiver table has no numeric source frame");
+    const auto sent = rt::aurora::decodeBx(rt::aurora::generateSample(toolCount, frame));
+    const auto checkComponents = [](const QTableWidgetItem *item, const auto &expected) {
+        require(item, "receiver table is missing a pose cell");
+        const auto parts = item->text().split(',');
+        require(parts.size() == qsizetype(expected.size()), "wrong number of displayed components");
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            bool ok = false;
+            const auto value = parts.at(qsizetype(i)).toDouble(&ok);
+            // 表格显示七位有效数字。
+            require(ok && std::abs(value - expected[i]) <= std::abs(expected[i]) * 1e-6,
+                    "receiver table changed a transmitted XYZ or WXYZ component");
+        }
+    };
+    for (int row = 0; row < toolCount; ++row) {
+        const auto &tool = sent.tools.at(row);
+        require(grid.item(row, 0) && grid.item(row, 0)->text() == QString::number(tool.handle),
+                "receiver table assigned a pose to the wrong handle");
+        checkComponents(grid.item(row, 2), tool.positionMm);
+        checkComponents(grid.item(row, 3), tool.quaternion);
+    }
+    require(grid.item(0, 3)->text() != grid.item(1, 3)->text(),
+            "tools on different simulated rays displayed the same quaternion");
+}
+
 void liveNdiStatus() {
     QSettings().clear();
     QTemporaryDir reports;
@@ -433,6 +464,7 @@ void liveNdiStatus() {
                shown(1, 16, QStringLiteral("消融准备")) && shown(2, 16, QStringLiteral("消融中")) &&
                shown(3, 13, QStringLiteral("NaN"));
     }), "failed to display the transmitted status and handle-specific sheath states");
+    checkSimulatedToolRows(*grid, w.selectedConfig().ndiTools);
     require(until([&] {
         const auto ep = w.reportForExport()["receiver"].toObject()["display"].toObject()["ep"].toObject();
         return ep["timed_replay"].toBool() && ep["total_samples"].isNull() &&
@@ -576,8 +608,9 @@ void presentation() {
     ndi["tools"] = QJsonArray{missing};
     view["ndi"] = ndi;
     w.presentReceiverReport(QJsonObject{{"display", view}});
-    require(tools->item(0, 2)->text() == QStringLiteral("无有效位置"),
-            "Missing reused old or zero coordinate");
+    require(tools->item(0, 2)->text() == QStringLiteral("无有效位置") &&
+                tools->item(0, 3)->text() == QStringLiteral("无有效姿态"),
+            "Missing reused an old position or quaternion");
     ndi["tools"] = QJsonArray{tool};
     ndi["stale"] = true;
     view["ndi"] = ndi;

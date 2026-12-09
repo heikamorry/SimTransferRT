@@ -235,29 +235,42 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
     stats_[id].cacheHighWater = std::max<std::uint64_t>(stats_[id].cacheHighWater, cache.size());
 }
 
-// STATUS 不能分片。负载超限或待发队列已满时记为丢弃，只有被接纳的快照才消耗新序号。
+// 将状态快照编码为单个 STATUS 数据报。返回值表示快照是否成功进入待发队列。
 bool Engine::submitStatus(Bytes payload, std::uint64_t when) {
+    // 1472 字节的数据报扣除 24 字节报头和 4 字节 CRC，最多携带 1444 字节负载。
+    // 待发队列最多保留 64 条 STATUS。拒收时计入丢弃，并在分配序号前返回。
     if (payload.size() > 1444 || statuses_.size() >= 64) {
         ++statusDropped_;
         return false;
     }
+
+    // 使用当前 STATUS 序号后递增计数器。when 是状态确认时刻，单位为微秒。
     Status s;
     s.sequence = nextStatus_++;
     s.timestampUs = when;
     s.payload = std::move(payload);
+
+    // 将编码后的数据报、确认时刻和序号一起追加到队尾，供后续调度和延迟统计使用。
     statuses_.push_back({encodeStatus(s), when, s.sequence});
+
+    // 累计接纳数加一，并用入队后的实际长度更新队列的历史峰值。
     ++statusAccepted_;
     statusHigh_ = std::max<std::uint64_t>(statusHigh_, statuses_.size());
     return true;
 }
 
-// 按模块号和帧号找到原分片缓存，再核对请求下标。已在补发队列中的下标只计重复请求，
-// 避免同一缺片挤占队列。
+// 处理接收端发来的缺片请求，从发送缓存查找原帧并逐片安排补发。
+// p 指向 NACK 报文的首字节，n 是报文字节数，now 是发送端处理这次反馈的微秒时刻。
 void Engine::feedback(const std::uint8_t *p, std::size_t n, std::uint64_t now) {
     try {
+        // 解码时校验报文格式、CRC、模块号和协议允许的片号范围。
         const auto nack = decodeNack(p, n);
+
+        // 模块号 1 和 2 分别对应下标 0 和 1。解码成功便计入该模块收到的 NACK 数。
         auto &m = stats_[nack.moduleId - 1];
         ++m.nacks;
+
+        // 在所属模块的发送缓存中按帧号查找原帧。找不到时记录一次缓存未命中。
         auto &cache = caches_[nack.moduleId - 1];
         auto it = std::find_if(cache.begin(), cache.end(), [&](const auto &s) {
             return s->p->frameId == nack.frameId;
@@ -266,95 +279,143 @@ void Engine::feedback(const std::uint8_t *p, std::size_t n, std::uint64_t now) {
             ++m.cacheMisses;
             return;
         }
+
+        // 按原帧的负载字节数算出总片数。只要有一个请求下标达到或超过总片数，就拒绝整条 NACK。
         try {
             validateIndices(nack, rt::fragmentCount((*it)->p->payload->byteSize));
         } catch (const ProtocolError &) {
             ++m.invalidNacks;
             return;
         }
+
+        // 累计通过下标校验的请求片数，其中也包含稍后因重复或队满而跳过的请求。
         m.requestedFragments += nack.indices.size();
         for (auto index : nack.indices) {
+            // it 是缓存迭代器。*it 引用缓存中的共享指针，**it 引用该指针管理的帧槽。
             auto &slot = **it;
+
+            // 集合包含本帧已排队或在途的补发片号。片号已登记时，将本次请求计为重复。
             if (slot.pendingRetries.count(index)) {
                 ++m.duplicatePending;
                 continue;
             }
+
+            // 两个模块共用一个最多容纳 4096 条任务的补发队列。队满时拒收当前分片请求。
             if (retries_.size() >= 4096) {
                 ++m.retryQueueDrops;
                 continue;
             }
+
+            // 登记单个待补发片号供后续去重，再将帧槽共享指针、分片下标和请求时刻一并入队。
             slot.pendingRetries.insert(index);
             retries_.push_back({*it, index, now});
         }
+
+        // 只统计队列中属于本模块的待发补发任务，再更新该模块的历史峰值。
+        // 补发提交给传输层后即出队，片号在发送结算时才从 pendingRetries 中移除。
         const auto modulePending =
             std::count_if(retries_.begin(), retries_.end(), [&](const Retry &r) {
                 return r.slot->p->moduleId == nack.moduleId;
             });
         m.retryHighWater = std::max<std::uint64_t>(m.retryHighWater, modulePending);
     } catch (const ProtocolError &) {
+        // 报文解码失败记入全局无效反馈数，命中缓存后的下标校验错误由内层按模块统计。
         ++invalidFeedback_;
     }
 }
 
+// 更新有效发送速率。rate 的单位是 Mbps，now 是当前时刻，单位为微秒。
 void Engine::setEffectiveMbps(unsigned rate, std::uint64_t now) {
+    // 零速率无法用于节拍换算，新旧速率相同时直接返回。
     if (!rate || rate == rate_)
         return;
-    // 速率预算改变时保留首发的绝对计划时刻，否则已经错过的截止时间会被重新起算，报告将低估迟延。
+
+    // allowedTick_ 记录实际最早何时允许发下一个包，originalTick_ 记录 DATA 的原计划发送节拍。
+    // 节拍按微秒乘以速率保存。先除以旧速率并向上取整到微秒，再乘新速率写回节拍。
+    // 保留 DATA 原计划对应的时刻，后续可据此统计实际发送迟延。
     allowedTick_ = ((allowedTick_ + rate_ - 1) / rate_) * rate;
     originalTick_ = ((originalTick_ + rate_ - 1) / rate_) * rate;
     rate_ = rate;
+
+    // 用新速率把 now 换成节拍。实际门槛取当前时刻与换算后的门槛中较晚的一个。
     allowedTick_ = std::max(allowedTick_, now * rate_);
+
+    // 累计实际生效的速率切换次数。
     ++rateChanges_;
 }
 
+// 记录指定模块下次计划采样的时刻 time，单位为微秒。
+// 若补发包预计会占线到未来的采样点，调度器会暂缓补发，为新帧首发留出机会。
 void Engine::setNextSample(std::uint8_t id, std::uint64_t time) {
+    // NDI 和 EP 的模块号分别为 1 和 2，对应数组下标 0 和 1。
     if (id == 1 || id == 2)
         nextSample_[id - 1] = time;
 }
 
+// 扫描 NDI 和 EP 的缓存，供 nextDueUs() 判断是否还有首发相关的调度任务。
 bool Engine::pendingInitial() const {
     for (const auto &c : caches_)
         for (const auto &s : c)
+            // 首发尚未结算时立即返回。首发已结算的帧也可能还有注入重复包待发。
             if (!s->finalized || s->duplicatePending)
                 return true;
     return false;
 }
 
+// 返回发送线程下次可检查发包的时刻，单位为微秒。特殊返回值表示在途或空闲。
 std::uint64_t Engine::nextDueUs() const {
     if (inFlight_)
         return 0; // 已有在途报文时，下一次调度优先轮询完成事件。
+
+    // STATUS、首发相关任务和补发都排空时，用 UINT64_MAX 表示暂无发包时刻。
+    // 发送线程仍会等待新工作，或按反馈轮询等其他期限唤醒。
     if (statuses_.empty() && !pendingInitial() && retries_.empty())
         return UINT64_MAX;
+
+    // 将实际限速门槛换成微秒，向上取整到第一个达到门槛的整微秒时刻。
     return (allowedTick_ + rate_ - 1) / rate_;
 }
 
-// 帧的首发只结算一次。所有分片都成功后才进入已提交账本，截止时间则从实际采样打点起算，
-// NDI 为 15 毫秒，EP 为 18 毫秒。
+// 整帧的首发尝试都得到结果后统一结算。end 是最后一次首发尝试的结算时刻，单位为微秒。
 void Engine::finalize(Slot &s, std::uint64_t end) {
+    // 帧槽只结算一次，避免重复计数或入账。
     if (s.finalized)
         return;
     s.finalized = true;
     auto &m = stats_[s.p->moduleId - 1];
+
+    // 首发耗时从实际采样算到末片结算。结束打点早于采样时按 0 计，避免无符号减法下溢。
     const auto elapsed = end >= s.p->sampleUs ? end - s.p->sampleUs : 0;
+    // NDI 的首发时限为 15 毫秒，EP 为 18 毫秒，换算成微秒与 elapsed 比较。
     const auto limit = s.p->moduleId == 1 ? 15000ULL : 18000ULL;
+
+    // 所有分片的首发都取得本地发送成功结果时，才记为完整首发，并写入账本和耗时统计。
     if (s.successful == s.p->payload->packets.size()) {
         ++m.initialComplete;
         m.submitted.add(*s.p);
         duration_[s.p->moduleId - 1].add(elapsed, limit);
     } else
         ++m.initialIncomplete;
+
+    // 开启分片跟踪时，汇总从首片尝试到末片结算的逐片时序记录。
     if (s.fragmentTrace)
         finishFragmentSpan(s);
+
+    // 无论首发是否完整，耗时严格超过该模块的时限都计为超期。
     if (elapsed > limit) {
         ++m.deadlineMisses;
         const auto &p = *s.p;
+        // 记录帧号、采样和首发打点、绝对截止时刻以及首发完整性，供后续定位迟延。
         InitialDeadlineEvent event{
             p.moduleId, p.frameId,          p.plannedSampleUs,
             p.sampleUs, p.readyUs,          s.firstAttemptUs,
             end,        p.sampleUs + limit, s.successful == p.payload->packets.size(),
             {}};
+        // 开启交接跟踪时，也附上首片调度记录以分析帧就绪后的等待。
         if (s.firstDispatch)
             event.firstDispatch = *s.firstDispatch;
+
+        // 最多保留 32 条超期明细。列表满后，只有超期更久的新记录才替换超期最短的旧记录。
         if (initialDeadlineEvents_.size() < 32) {
             initialDeadlineEvents_.push_back(event);
         } else {

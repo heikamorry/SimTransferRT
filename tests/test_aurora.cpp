@@ -2,6 +2,8 @@
 #include "sources/AuroraSource.h"
 #include "sources/NdiSource.h"
 #include "protocol/PacketCodec.h"
+#include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -34,11 +36,112 @@ rt::Bytes ascii(const std::string &s) {
 void bodyCrc(rt::Bytes &b) {
     rt::writeLe16(b.data() + b.size() - 2, rt::aurora::crc16(b.data() + 6, b.size() - 8));
 }
+
+// 用四元数的旋转矩阵验证 R(q) 的第三列等于单位径向量，独立于生成器的求解公式。
+template <class T>
+void requireRadial(const std::array<T, 4> &q, const std::array<float, 3> &p, double tolerance) {
+    const double w = q[0], x = q[1], y = q[2], z = q[3];
+    require(std::abs(w * w + x * x + y * y + z * z - 1) < tolerance, "unit quaternion");
+    const std::array<double, 3> rotatedZ{2 * (x * z + w * y), 2 * (y * z - w * x),
+                                         1 - 2 * (x * x + y * y)};
+    const auto length = std::hypot(double(p[0]), double(p[1]), double(p[2]));
+    for (std::size_t i = 0; i < p.size(); ++i)
+        require(std::abs(rotatedZ[i] - p[i] / length) < tolerance, "rotated +Z must match XYZ");
+}
+
+void testRadialQuaternion() {
+    using rt::aurora::quaternionFromPosition;
+
+    struct Example {
+        std::array<float, 3> position;
+        std::array<double, 4> wxyz;
+    };
+
+    const Example examples[] = {
+        {{0, 0, 1}, {1, 0, 0, 0}},
+        {{0, 0, -1}, {0, 1, 0, 0}},
+        {{1, 0, 0}, {0.7071, 0, 0.7071, 0}},
+        {{0, 1, 0}, {0.7071, -0.7071, 0, 0}},
+        {{1, 1, 1}, {0.8881, -0.3251, 0.3251, 0}},
+    };
+    for (const auto &e : examples) {
+        const auto q = quaternionFromPosition(e.position);
+        require(q.has_value(), "reference direction has a pose");
+        for (std::size_t k = 0; k < q->size(); ++k)
+            require(std::abs((*q)[k] - e.wxyz[k]) < 5e-5, "reference WXYZ sign/order");
+        requireRadial(*q, e.position, 1e-12);
+    }
+    const std::array<float, 3> directions[] = {
+        {-3, 4, -5},
+        {1e-5f, -3e-6f, -1},
+        {1e30f, -2e30f, 3e30f},
+    };
+    for (const auto &p : directions) {
+        const auto q = quaternionFromPosition(p);
+        const auto scaled = quaternionFromPosition({2 * p[0], 2 * p[1], 2 * p[2]});
+        require(q && scaled, "finite nonzero directions have poses");
+        requireRadial(*q, p, 1e-12);
+        for (std::size_t k = 0; k < q->size(); ++k)
+            require(std::abs((*q)[k] - (*scaled)[k]) < 1e-12, "positive radial scale invariance");
+    }
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    for (const std::array<float, 3> p :
+         {std::array<float, 3>{0, 0, 0}, {1e-12f, 0, 0}, {nan, 1, 2}, {1, inf, 2}, {1, 2, -inf}})
+        require(!quaternionFromPosition(p), "undefined radial direction must be rejected");
+}
+
+std::uint32_t floatBits(float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+void testSimulatedBxPoses() {
+    using namespace rt::aurora;
+    constexpr std::size_t handles = 3;
+    Reply previous;
+    for (const auto frame : {0u, 8u}) {
+        const auto bytes = generateSample(handles, frame);
+        require(bytes.size() == 11 + 42 * handles && bytes[6] == handles, "valid BX geometry");
+        require(rt::readLe16(bytes.data() + 4) == crc16(bytes.data(), 4) &&
+                    rt::readLe16(bytes.data() + bytes.size() - 2) ==
+                        crc16(bytes.data() + 6, bytes.size() - 8),
+                "simulated BX CRC16");
+        const auto decoded = decodeBx(bytes);
+        require(decoded.tools.size() == handles, "all simulated handles decoded");
+        for (std::size_t i = 0; i < handles; ++i) {
+            const auto &tool = decoded.tools[i];
+            const auto *record = bytes.data() + 7 + 42 * i;
+            require(tool.handle == i + 1 && record[0] == tool.handle && record[1] == 1 &&
+                        tool.status == HandleStatus::Valid && tool.frameNumber == frame,
+                    "handle, status and frame number belong to the same record");
+            const std::array<float, 3> xyz{float(i), float(std::sin(frame * 0.01)), 100.0f};
+            require(tool.positionMm == xyz, "simulation trajectory preserved");
+            const auto q = quaternionFromPosition(xyz);
+            require(q.has_value(), "simulated position has a radial direction");
+            for (std::size_t k = 0; k < q->size(); ++k) {
+                const auto expected = static_cast<float>((*q)[k]);
+                require(tool.quaternion[k] == expected &&
+                            rt::readLe32(record + 2 + 4 * k) == floatBits(expected),
+                        "wire and decoded WXYZ match the tool's computed float32");
+            }
+            for (std::size_t k = 0; k < xyz.size(); ++k)
+                require(rt::readLe32(record + 18 + 4 * k) == floatBits(xyz[k]), "wire XYZ offsets");
+            requireRadial(tool.quaternion, xyz, 1e-6);
+            if (!previous.tools.empty())
+                require(tool.quaternion != previous.tools[i].quaternion, "new sample updates pose");
+        }
+        previous = decoded;
+    }
+}
 } // 匿名命名空间结束
 
 int main() {
     using namespace rt::aurora;
     try {
+        testRadialQuaternion();
+        testSimulatedBxPoses();
         // 用已知 ASCII 和 CRC16 参考值验证算法本身，随后再测试编码和解码，
         // 避免同一错误在往返中互相抵消。
         const std::string okay = "OKAY";
@@ -292,7 +395,12 @@ int main() {
                 },
                 cancel);
         });
-        auto loop = replaySourceFactory(generateSample(1, 32), 60)();
+        // 回放和设备可以报告任意滚转角。给同一坐标提供与径向模拟姿态不同的实测 WXYZ。
+        auto recorded = simTwo.reply;
+        const std::array<float, 4> measured{0.5f, -0.5f, -0.5f, 0.5f};
+        recorded.tools[0].quaternion = measured;
+        const auto recordedBx = encodeBx(recorded);
+        auto loop = replaySourceFactory(recordedBx, 60)();
         loop->start(cancel);
         auto loopOne = loop->read(
             [] {
@@ -306,8 +414,10 @@ int main() {
             cancel);
         require(loop->kind() == "replay" && loop->actualHz() == 0 && loop->counterHz() == 0 &&
                     loopOne.newSourceFrame && !loopTwo.newSourceFrame && !loopTwo.semanticChange &&
-                    loopTwo.reply.tools[0].frameNumber == 32,
+                    loopTwo.reply.tools[0].frameNumber == 8,
                 "static reply queries must not masquerade as new 60Hz hardware samples");
+        require(loopOne.bytes == recordedBx && loopTwo.reply.tools[0].quaternion == measured,
+                "replay preserves recorded bytes and pose");
         loop->shutdown();
         unsigned stopCommands = 0;
         Exchange hardware = [&](const std::string &cmd, std::uint32_t timeout,
@@ -326,7 +436,7 @@ int main() {
             if (cmd.rfind("PHSR:", 0) == 0)
                 return ascii("00");
             if (cmd.rfind("BX:", 0) == 0)
-                return generateSample(1, 8);
+                return recordedBx;
             if (cmd.rfind("TSTOP:", 0) == 0)
                 ++stopCommands;
             return ascii("OKAY");
@@ -341,6 +451,8 @@ int main() {
         require(real->kind() == "device" && real->actualHz() == 40 && real->counterHz() == 320 &&
                     !unmapped.sourceTime,
                 "real factory does not fabricate a shared hardware timestamp");
+        require(unmapped.bytes == recordedBx && unmapped.reply.tools[0].quaternion == measured,
+                "device preserves the measured quaternion");
         cancel = true;
         real->shutdown();
         require(stopCommands == 1, "shutdown sends bounded TSTOP after acquisition cancellation");

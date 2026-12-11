@@ -121,19 +121,35 @@ Engine::Engine(Config c, unsigned liveLinkMbps)
     }
 }
 
+std::size_t Engine::unsubmittedFragments(const Slot &slot) const {
+    // next 在本地结算时推进，传输层已经接纳的在途首发片要单独扣除。
+    const bool originalInFlight = inFlight_ && inFlight_->slot.get() == &slot &&
+                                  !inFlight_->retry && !inFlight_->duplicate;
+    return slot.p->payload->packets.size() - slot.next - (originalInFlight ? 1 : 0);
+}
+
+Engine::ModuleCache::const_iterator Engine::oldestRetirable(const ModuleCache &cache) const {
+    return std::find_if(cache.begin(), cache.end(), [this](const auto &slot) {
+        return slot->finalized || unsubmittedFragments(*slot) == 0;
+    });
+}
+
+bool Engine::canSubmit(std::uint8_t moduleId) const {
+    const auto &cache = caches_.at(moduleId - 1);
+    return cache.size() < CacheCapacity || oldestRetirable(cache) != cache.end();
+}
+
 // 处理缓存淘汰或发送停止时的结算。stopping 为真表示发送停止，否则表示缓存淘汰。
 void Engine::cancel(Slot &s, bool stopping) {
     s.duplicatePending = false; // 取消尚未提交的注入重复包。
     auto &m = stats_[s.p->moduleId - 1]; // 取本帧所属模块的统计。
 
-    // pending 表示在途调度属于本帧，original 则进一步限定为首发分片。
+    // 同一帧的在途补发在缓存退役后仍可完成。
     const bool pending = inFlight_ && inFlight_->slot.get() == &s;
-    const bool original = pending && !inFlight_->retry && !inFlight_->duplicate;
-    // 从总片数扣除已结算的首发尝试和当前在途首发，得到尚未提交的首发分片数。
-    const auto left = s.p->payload->packets.size() - s.next - (original ? 1 : 0);
+    const auto left = unsubmittedFragments(s);
 
     // 停止时将尚未结算的帧记为首发不完整。缓存淘汰时，若只剩最后一片首发在途，则等它完成后再结算。
-    if (!s.finalized && (stopping || !original || left)) {
+    if (!s.finalized && (stopping || left)) {
         ++m.initialIncomplete;
         if (stopping)
             m.unsentAtStop += left;
@@ -154,7 +170,7 @@ void Engine::cancel(Slot &s, bool stopping) {
     s.pendingRetries.clear(); // 清理本帧的补发去重下标，由调用方清理全局补发队列。
 }
 
-void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
+bool Engine::submit(PreparedPtr p, FrameHandoff handoff) {
     // 校验帧指针、编码负载和模块号，并核对分片数是否与原始负载长度相符。
     if (!p || !p->payload || (p->moduleId != 1 && p->moduleId != 2) ||
         p->payload->packets.size() != rt::fragmentCount(p->payload->byteSize))
@@ -163,9 +179,15 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
     // NDI 和 EP 的模块号为 1 和 2，分别对应缓存下标 0 和 1。
     const auto id = p->moduleId - 1;
     auto &cache = caches_[id];
-    // 每个模块最多缓存四帧。缓存已满时，先按淘汰规则收尾队首旧帧。
-    if (cache.size() == 4) {
-        auto old = cache.front();
+    // 四个槽都有首发片待提交时，拒收整帧，让之前接纳的帧继续完成首发。
+    if (cache.size() == CacheCapacity) {
+        const auto retired = oldestRetirable(cache);
+        if (retired == cache.end()) {
+            ++stats_[id].ingressRejectedFrames;
+            stats_[id].ingressRejectedFragments += p->payload->packets.size();
+            return false;
+        }
+        const auto &old = *retired;
         cancel(*old, false);
         // 按帧槽匹配旧帧的补发任务。remove_if 将保留项前移，erase 删除余下的尾部区间。
         retries_.erase(std::remove_if(retries_.begin(), retries_.end(),
@@ -173,7 +195,7 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
                                           return r.slot == old;
                                       }),
                        retries_.end());
-        cache.pop_front();
+        cache.erase(retired);
     }
 
     // 为新帧创建独立的发送状态，并将预备帧的共享指针移入帧槽。
@@ -233,6 +255,7 @@ void Engine::submit(PreparedPtr p, FrameHandoff handoff) {
     cache.push_back(slot);
     ++stats_[id].accepted;
     stats_[id].cacheHighWater = std::max<std::uint64_t>(stats_[id].cacheHighWater, cache.size());
+    return true;
 }
 
 // 将状态快照编码为单个 STATUS 数据报。返回值表示快照是否成功进入待发队列。
@@ -430,63 +453,81 @@ void Engine::finalize(Slot &s, std::uint64_t end) {
     }
 }
 
+// 开启分片跟踪后，在每片首发尝试结算时记录本片时序，并更新整帧耗时统计。
 void Engine::recordFragment(Slot &slot, FragmentInterval row) {
     auto &span = *slot.fragmentTrace;
     if (span.fragments.empty()) {
+        // 首片尝试时刻是整帧首发跨度的起点。
         span.firstAttemptUs = row.attemptUs;
+        // 保存首片计入前的全局调度计数，供整帧结算时统计穿插的调度次数。
         slot.fragmentCountsAtFirst = fragmentCounts_;
     } else {
+        // 从同一帧上一片的首发结算时刻起，计算到本片尝试前有多少时间归入限速等待。
         const auto previousEnd = span.fragments.back().endUs;
+        // 若上一片结算时已允许发包，等待为 0。否则计到允许发包的时刻，最迟计到本片尝试时刻。
         row.pacingGapUs = std::clamp(row.pacingDueUs, previousEnd, row.attemptUs) - previousEnd;
+        // 整帧的限速等待等于各相邻首发分片之间这部分时间之和。
         span.pacingGapUs += row.pacingGapUs;
     }
     if (row.called) {
+        // 首次调用前的等待从首片尝试算起，后续调用间隔从上一次调用对应的结算时刻算起。
         if (span.callCount == 0)
             span.beforeFirstCallUs = row.callStartUs - span.firstAttemptUs;
         else
             span.betweenCallsUs += row.callStartUs - slot.lastCallEndUs;
+        // 累计从调用开始到本地结算的耗时，包含异步发送等待完成结果的时间。
         span.ownCallUs += row.endUs - row.callStartUs;
         slot.lastCallEndUs = row.endUs;
         ++span.callCount;
     }
+    // 故障注入丢弃的分片也有一条首发尝试记录。
     span.fragments.push_back(row);
 }
 
+// 末片首发结算后，汇总逐片时序，并保留耗时最长的帧供诊断。
 void Engine::finishFragmentSpan(Slot &slot) {
     auto &span = *slot.fragmentTrace;
     span.endUs = span.fragments.back().endUs;
+    // 所有分片的首发都在本地结算为成功，才算首发完整。
     span.complete = slot.successful == slot.p->payload->packets.size();
     // 直方图只把严格超过阈值的样本计入超限，这里需把恰好 18 毫秒的样本也计入。
     fragmentSpanHistograms_[span.moduleId - 1].add(span.spanUs(), 17999);
+    // 从最后一个实际调用传输层的分片在本地结算起，计到本帧末片首发结算。若末片也调用了传输层，两者相差 0。
     if (span.callCount)
         span.afterLastCallUs = span.endUs - slot.lastCallEndUs;
     else
+        // 整帧都未调用传输层时，整个首发跨度归入首次调用前的时间。
         span.beforeFirstCallUs = span.spanUs();
+    // 首片的快照取在它自身计数前，因此差值也包含本帧此前的首发调度。
     const auto &atFirst = slot.fragmentCountsAtFirst;
     span.intervening = {fragmentCounts_.ndi - atFirst.ndi, fragmentCounts_.ep - atFirst.ep,
                         fragmentCounts_.status - atFirst.status,
                         fragmentCounts_.retry - atFirst.retry,
                         fragmentCounts_.duplicate - atFirst.duplicate};
-    // 调度计数在发送后更新。扣掉本帧此前的首发次数时，应排除当前正在结算的最后一次。
+    // 末片尚未计数，扣去本帧前 N−1 片后，剩下的就是首发期间穿插的其他调度。
     auto &sameModule = span.moduleId == NdiModule ? span.intervening.ndi : span.intervening.ep;
     sameModule -= span.fragments.size() - 1;
 
+    // 结算后的记录由诊断条目共享，每个模块各自保留首片尝试到末片结算跨度最长的一帧。
     slot.finishedSpan = std::move(slot.fragmentTrace);
     auto &worst = worstFragmentSpan_[span.moduleId - 1];
     if (!worst || span.spanUs() > worst->spanUs())
         worst = slot.finishedSpan;
     if (span.moduleId == EpModule) {
+        // 若发包间隔超限记录中的前一个报文来自本帧，为该记录补上整帧时序。
         if (slot.gapEpFrameIndex) {
             auto &frame = gapPreviousEpFrames_[*slot.gapEpFrameIndex];
             frame.span = slot.finishedSpan;
             frame.awaitingFinalize = false;
         }
+        // 若最长 NDI 等待已关联到本帧，此时可以回填完整的 EP 首发时序。
         if (pendingNdiWaitEp_.lock().get() == &slot) {
             worstNdiWaitEp_ = slot.finishedSpan;
             pendingNdiWaitEp_.reset();
         }
         return;
     }
+    // NDI 分别比较就绪到末片结算的总耗时、就绪到首片尝试的等待。只有后者刷新时才重新匹配 EP 帧。
     if (!worstNdiReadyToEnd_ || span.readyToEndUs() > worstNdiReadyToEnd_->readyToEndUs())
         worstNdiReadyToEnd_ = slot.finishedSpan;
     if (worstNdiWait_ && span.readyToFirstUs() <= worstNdiWait_->readyToFirstUs())
@@ -494,7 +535,7 @@ void Engine::finishFragmentSpan(Slot &slot) {
     worstNdiWait_ = slot.finishedSpan;
     worstNdiWaitEp_.reset();
     pendingNdiWaitEp_.reset();
-    // EP 帧可能早于或晚于本次 NDI 调度完成。只有两侧已经观测到的时间区间才能用来判断它们是否重叠。
+    // 在缓存中选出与 NDI 首片等待区间重叠最久的 EP 帧。尚未结算的帧只算到最近一片的结算时刻。
     std::uint64_t longestOverlap = 0;
     for (const auto &ep : caches_[EpModule - 1]) {
         const auto *observed = ep->finishedSpan ? ep->finishedSpan.get() : ep->fragmentTrace.get();
@@ -553,45 +594,51 @@ void Engine::recordEvent(const PacketEvent &event) {
     lowestPacketEvent_ = static_cast<std::size_t>(lowest - worst_.begin());
 }
 
-// 这条例外规则只检查尚未首发的单包 NDI。EP 已有至少两片成功首发且本帧还未让行时，
-// 才估算插入该包后两者的剩余时间。
+// 判断能否在当前 EP 分片边界先发一个 NDI 包。返回 true 时，调用方改选 NDI，并标记本 EP 帧已让行。
 bool Engine::canServeNdiAtEpBoundary(const Slot &ndi, const Slot &ep, std::uint64_t now) const {
+    // 每帧 EP 最多让行一次，且须已首发至少两片、此前各片全部成功。NDI 须为尚未首发的单包帧，故障注入须关闭。
     if (ep.yieldedToNdi || ep.next < 2 || ep.successful != ep.next || ndi.next ||
         ndi.p->payload->packets.size() != 1 || config_.faults.any())
         return false;
+    // NDI 的 15 ms 时限从实际采样算起。EP 首片尝试后须已过去一段时间，才能据此估算每片耗时。
     const auto ndiDeadline = ndi.p->sampleUs + 15000;
     if (now >= ndiDeadline || now <= ep.firstAttemptUs)
         return false;
-    // 较新的采样计划不能提前仍在发送的 EP 首发时间线，应等到这条时间线上允许切换的包边界再调度。
+    // DATA 的原计划发送节拍走到 NDI 的计划采样时刻后，才允许在这个分片边界让行。
     if (originalTick_ / rate_ < ndi.p->plannedSampleUs)
         return false;
 
-    // 一个估计使用已发送前缀的整体耗时，另一个取最近一次服务间隔，后者也包含上次传输调用的耗时。
+    // 从 EP 首片尝试到现在的总时间除以已首发片数，向上取整，得到平均每片耗时。
     const auto averageUs = (now - ep.firstAttemptUs + ep.next - 1) / ep.next;
+    // 从最近一次 EP 首发开始算到现在，可反映最近的发送和调度等待。取两种估计中较长的一项。
     const auto recentUs = now - lastStart_[EpModule - 1];
     const auto serviceUs = std::max<std::uint64_t>(averageUs, recentUs);
+    // rate_ 的单位是 Mbit/s，即每微秒传输的比特数。将线路字节数换算为微秒并向上取整。
     const auto wireUs = [this](std::uint64_t bytes) {
         return (bytes * 8 + rate_ - 1) / rate_;
     };
+    // NDI 报文长度已含协议开销，再加 66 字节线路开销。其线路耗时和实测每片耗时都须能放进 NDI 的剩余时间。
     const auto ndiCost = std::max(serviceUs, wireUs(ndi.p->payload->packets.front().size + 66));
     if (ndiCost > ndiDeadline - now)
         return false;
     const auto epDeadline = ep.p->sampleUs + 18000;
     if (now >= epDeadline)
-        return true; // 按剩余预算判断，此时只有 NDI 仍有机会赶上自己的截止时间。
+        return true; // EP 从采样算起的 18 ms 预算已用尽，优先发仍有机会按时完成的 NDI。
 
     const auto &payload = *ep.p->payload;
     if (ep.next >= payload.packets.size())
-        return false; // 此时只剩注入的重复尾片，无需再为 EP 首发保留时间。
+        return false; // 已无待首发的 EP 分片，也就无需计算余下每片的时间预算。
+    // 已发的非尾片每片携带 PayloadStep 字节。对余下的有效载荷，逐片加回协议和线路开销。
     const auto remaining = payload.packets.size() - ep.next;
     const auto remainingBytes = payload.byteSize - ep.next * rt::PayloadStep;
     const auto epWireUs = wireUs(remainingBytes + remaining * (rt::Overhead + 66));
-    // 除一个 NDI 包的服务预算外，再为 EP 预留一毫秒。服务耗时取实测值和当前链路预算中较慢的一项。
+    // 从 EP 的剩余时间中预留 1 ms，再扣除插入 NDI 的耗时，余下的时间交给 EP 剩余分片。
     constexpr std::uint64_t marginUs = 1000;
     const auto available = epDeadline - now;
     if (available <= marginUs || ndiCost > available - marginUs)
         return false;
     const auto leftover = available - marginUs - ndiCost;
+    // 剩余 EP 分片的总线路耗时须在余量内，实测每片耗时也不能超过平均每片可用的时间。
     return epWireUs <= leftover && serviceUs <= leftover / remaining;
 }
 

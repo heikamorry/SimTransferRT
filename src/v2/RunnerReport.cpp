@@ -440,7 +440,10 @@ std::string report(const State &s) {
           << ",\"sampling_deviation\":" << distribution(a.deviation)
           << ",\"sampling_lateness\":" << distribution(a.lateness) << ",\"producer_wait\":";
         writeProducerWait(o, a.wait);
-        o << ",\"accepted\":" << m.accepted << ",\"initial_complete\":" << m.initialComplete
+        o << ",\"accepted\":" << m.accepted
+          << ",\"ingress_rejected_frames\":" << m.ingressRejectedFrames
+          << ",\"ingress_rejected_fragments\":" << m.ingressRejectedFragments
+          << ",\"initial_complete\":" << m.initialComplete
           << ",\"initial_incomplete\":" << m.initialIncomplete
           << ",\"deadline_misses\":" << m.deadlineMisses << ",\"send_errors\":" << m.sendErrors
           << ",\"datagrams\":" << m.datagrams << ",\"bytes\":" << m.bytes
@@ -562,6 +565,14 @@ std::string report(const State &s) {
                 : (a.deviation.maxUs >= 1000 ? "fail" : "pass"),
             "Device host query intervals cannot establish hardware sample jitter; the <1 ms "
             "engineering threshold is unchanged");
+        const bool measuredInitial = a.built && a.kind != "device";
+        const char *initialStatus = "not_tested";
+        if (m.ingressRejectedFrames ||
+            (measuredInitial && (m.deadlineMisses || m.initialIncomplete)))
+            initialStatus = "fail";
+        else if (measuredInitial)
+            initialStatus =
+                s.finished ? (m.initialComplete == a.built ? "pass" : "fail") : "running";
         row("initial_submission", i + 1, name + " complete initial transmission",
             s.asynchronous ? "Sample to observation of all successful local completion handlers "
                              "(not NIC egress)"
@@ -569,16 +580,14 @@ std::string report(const State &s) {
                              "retains host-request proxy separately",
             i == 0 ? "<= 15000 us" : "<= 18000 us",
             std::to_string(m.initialDuration.maxUs) + " us; " + std::to_string(m.deadlineMisses) +
-                " late; " + std::to_string(m.initialIncomplete) + " incomplete; " +
+                " late; " + std::to_string(m.initialIncomplete) + " incomplete after admission; " +
+                std::to_string(m.ingressRejectedFrames) + " rejected before admission; " +
                 std::to_string(m.initialComplete) + "/" + std::to_string(a.built) +
                 " complete/built",
-            !a.built || a.kind == "device"
-                ? "not_tested"
-                : (m.deadlineMisses || m.initialIncomplete
-                       ? "fail"
-                       : (!s.finished ? "running"
-                                      : (m.initialComplete == a.built ? "pass" : "fail"))),
-            a.kind == "device"
+            initialStatus,
+            m.ingressRejectedFrames
+                ? "Built frames rejected at admission count against initial completion."
+            : a.kind == "device"
                 ? "Device common timestamp does not independently establish source-to-host clock "
                   "offset or physical egress"
                 : "The maximum covers completed frames. During a run, in-flight frames and "

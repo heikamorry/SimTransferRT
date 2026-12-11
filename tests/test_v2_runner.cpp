@@ -55,6 +55,20 @@ void initialSubmissionVerdict() {
     require(status() == "fail", "final counter mismatch must remain failed");
     module.initialComplete = 10;
     require(status() == "pass", "fully drained initial submissions must pass");
+
+    state.sources[0].sampled = state.sources[0].built = 5;
+    module.accepted = module.initialComplete = 4;
+    module.ingressRejectedFrames = 1;
+    module.ingressRejectedFragments = 3;
+    for (const bool finished : {false, true}) {
+        state.finished = finished;
+        require(status() == "fail", "admission rejection fails live and final initial submission");
+    }
+    const auto json = rt::v2::runner_detail::report(state);
+    require(json.find("\"ingress_rejected_frames\":1") != std::string::npos &&
+                json.find("\"ingress_rejected_fragments\":3") != std::string::npos &&
+                json.find("4/5 complete/built") != std::string::npos,
+            "rejected frames remain in the built denominator and report their fragment cost");
 }
 
 struct Capture {
@@ -62,6 +76,7 @@ struct Capture {
     std::vector<rt::v2::DataPacket> packets;
     std::atomic<unsigned> statuses{0};
     std::atomic<unsigned> receives{0};
+    std::atomic<bool> backpressured{false};
     bool failOpen = false;
     bool failSend = false;
     bool failFirstRead = false;
@@ -113,6 +128,13 @@ class Transport : public rt::IUdpTransport {
         incoming.sourceIp = "127.0.0.1";
         incoming.bytes.assign(nack.bytes.begin(), nack.bytes.begin() + nack.size);
         return true;
+    }
+
+    rt::SendDisposition submitDatagram(const std::uint8_t *bytes, std::size_t size,
+                                       std::uint64_t token) override {
+        if (capture_->backpressured.load())
+            return rt::SendDisposition::Backpressure;
+        return rt::IUdpTransport::submitDatagram(bytes, size, token);
     }
 
     rt::ReceiveOutcome receiveFeedback(rt::IncomingDatagram &packet) override {
@@ -404,6 +426,70 @@ void frameHandoffReport() {
             "disabled restart clears the traced maximum");
 }
 
+// 传输层暂时拒绝接包，直到四个引擎槽和四个邮箱槽都被占用，再检查恢复后的采样下标。
+void checkTimedEpBackpressure(rt::v2::Config config) {
+    config.frameLimit = 8;
+    config.durationUs = 0;
+    config.statusIntervalUs = 0;
+    for (const bool fast : {false, true}) {
+        config.mailboxFastPath = fast;
+        config.handoffTrace = !fast;
+        auto capture = std::make_shared<Capture>();
+        capture->backpressured = true;
+        rt::v2::Session session(factory(capture));
+        session.start(config);
+        bool filled = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (session.busy() && std::chrono::steady_clock::now() < deadline) {
+            if (session.snapshot().nextEpId == config.initialEpId + config.frameLimit) {
+                filled = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        capture->backpressured = false;
+        if (!filled)
+            session.stop();
+        const auto result = session.wait();
+        require(filled && result.success && capture->packets.size() == config.frameLimit &&
+                    result.reportJson.find("\"queue_high_water\":4") != std::string::npos &&
+                    result.reportJson.find("\"cache_high_water\":4") != std::string::npos,
+                "timed EP retains eight groups across the bounded mailbox and engine");
+        for (unsigned i = 0; i < config.frameLimit; ++i) {
+            const auto &packet = capture->packets[i];
+            rt::ep::ReplayChunk chunk;
+            require(packet.frameId == config.initialEpId + i && !packet.retransmission &&
+                        rt::ep::decodeReplayChunk(packet.payload, chunk) == rt::ep::ChunkKind::Timed &&
+                        chunk.firstSample == i * 40 && chunk.sampleCount == 40,
+                    "timed EP sends every sampled group once and in order after backpressure");
+        }
+    }
+}
+
+void timedEpStalledTransport() {
+    rt::v2::Config config;
+    config.ndiEnabled = false;
+    config.statusIntervalUs = 0;
+    config.frameLimit = 16; // 四个引擎槽和四个邮箱槽填满后，还有后续采样点待读取。
+    auto capture = std::make_shared<Capture>();
+    capture->backpressured = true;
+    rt::v2::Session session(factory(capture));
+    session.start(config);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (session.busy() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const bool timedOutOnItsOwn = !session.busy();
+    if (!timedOutOnItsOwn) {
+        capture->backpressured = false;
+        session.stop();
+    }
+    const auto result = session.wait();
+    require(timedOutOnItsOwn && !result.success && !result.error.empty() &&
+                result.reportJson.find("\"ended_reason\":\"ep_backpressure_timeout\"") != std::string::npos &&
+                capture->packets.empty() && result.nextEpId == config.initialEpId + 8,
+            "a bounded timed source reports a stalled transport while its unread samples remain");
+}
+
 void timedEpReplay() {
     const auto path = std::filesystem::temp_directory_path() /
                       ("simrt-ep-replay-" + std::to_string(rt::monotonicUs()) + ".bin");
@@ -426,6 +512,7 @@ void timedEpReplay() {
     c.ndiEnabled = false;
     c.epReplayFile = path.u8string();
     c.epReplaySampleRateHz = 2000;
+    checkTimedEpBackpressure(c);
     c.durationUs = 196000; // EOF falls exactly on this boundary.
     require(rt::v2::epPayloadBytes(c, original.size()) == rt::ep::ReplayHeaderBytes + 160 &&
                 rt::v2::epPayloadBytes(c, 4) == rt::ep::ReplayHeaderBytes + 4,
@@ -505,6 +592,7 @@ void timedEpReplay() {
 void sampledEpSimulation() {
     rt::v2::Config c;
     c.ndiEnabled = false;
+    checkTimedEpBackpressure(c);
     // A 20-ms group has 400 or 401 points, crosses the template boundary and needs two UDP fragments.
     c.epSimulationSampleRateHz = 20025;
     c.durationUs = 55000;
@@ -940,6 +1028,7 @@ int main() {
         frameHandoffReport();
         timedEpReplay();
         sampledEpSimulation();
+        timedEpStalledTransport();
         fragmentTriggerReport();
         preserveIdsOnOpenFailure();
         failedReports();

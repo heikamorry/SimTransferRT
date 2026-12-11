@@ -683,7 +683,7 @@ QWidget *V2Window::createSendPage() {
     p_->senderStats =
         table({QStringLiteral("模块"), QStringLiteral("已构建"), QStringLiteral("完整首发"),
                QStringLiteral("跳采"), QStringLiteral("首发超期"), QStringLiteral("补发包"),
-               QStringLiteral("首发最大耗时 μs")},
+               QStringLiteral("首发最大耗时 μs"), QStringLiteral("入槽拒收帧")},
               "v2SenderStats");
     p_->senderStats->setMinimumHeight(102);
     sendLayout->addWidget(p_->senderStats, 1);
@@ -1302,6 +1302,7 @@ void V2Window::presentSenderReport(const QJsonObject &report) {
              {"built", "initial_complete", "skipped_slots", "deadline_misses", "retransmissions"})
             cell(p_->senderStats, i, col++, text(m[key]));
         cell(p_->senderStats, i, 6, text(m["initial_duration"].toObject()["max_us"]));
+        cell(p_->senderStats, i, 7, text(m["ingress_rejected_frames"]));
     }
     const auto rows = report["acceptance"].toArray();
     p_->acceptance->setRowCount(rows.size());

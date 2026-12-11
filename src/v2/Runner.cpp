@@ -213,6 +213,13 @@ struct SourceMailbox {
         return frame;
     }
 
+    bool empty(bool ringPath) {
+        if (ringPath)
+            return read.load(std::memory_order_relaxed) == write.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(mutex);
+        return queue.empty();
+    }
+
     std::atomic<std::uint64_t> nextSample{0};
     std::atomic<bool> done{false};
 };
@@ -669,7 +676,7 @@ void Session::Impl::execute(Config c) {
     std::atomic<unsigned> observedRate{0};
     std::mutex observationMutex;
     LinkObservation latestObservation;
-    auto publish = [&](const Engine *engine) {
+    auto publish = [&](const Engine *engine) -> std::shared_ptr<const State> {
         {
             std::lock_guard<std::mutex> lock(observationMutex);
             if (latestObservation.observedAtUs)
@@ -694,7 +701,8 @@ void Session::Impl::execute(Config c) {
         }
         const auto now = rt::monotonicUs();
         next->elapsedUs = local.startedUs && now > local.startedUs ? now - local.startedUs : 0;
-        publishState(std::move(next));
+        publishState(next);
+        return next;
     };
     try {
         local.link = observe(c);
@@ -770,6 +778,10 @@ void Session::Impl::execute(Config c) {
         std::uint64_t drainStart = 0;
         constexpr std::uint64_t drainLimitUs = 2000000;
         const bool timedEp = c.epEnabled && c.epSampleRateHz();
+        const bool finiteTimedEp =
+            timedEp && (c.frameLimit || c.durationUs || !c.epReplayFile.empty());
+        std::uint64_t epBlockedSince = 0;
+        std::uint64_t lastEpAttempts = 0;
         auto stopAt = c.durationUs && !timedEp ? local.startedUs + c.durationUs + drainLimitUs : UINT64_MAX;
         bool finishing = false;
         constexpr unsigned maxDispatchesPerPoll = 8;
@@ -799,8 +811,12 @@ void Session::Impl::execute(Config c) {
                 std::uint64_t publishedUs = 0;
                 std::uint64_t ndiDequeuedUs = 0;
                 std::uint64_t nextSample = 0;
+                // 定时 EP 已为这些采样点分配连续下标。引擎满时让帧留在邮箱，
+                // 邮箱满后生产者会推迟读取下一组采样点。
+                const bool canDequeue = i + 1 != EpModule || !timedEp || engine.canSubmit(EpModule);
                 if (ringPath) {
-                    p = sources[i].pop(c.fragmentTrace && i == 0 ? &publishedUs : nullptr);
+                    if (canDequeue)
+                        p = sources[i].pop(c.fragmentTrace && i == 0 ? &publishedUs : nullptr);
                     nextSample = sources[i].nextSample.load(std::memory_order_acquire);
                 } else {
                     auto &sourceBox = sources[i];
@@ -822,11 +838,13 @@ void Session::Impl::execute(Config c) {
                                 }
                             }
                         }
-                        p = std::move(sourceBox.queue.front().frame);
-                        ticket = std::move(sourceBox.queue.front().ticket);
-                        sourceBox.queue.pop_front();
-                        if (ticket)
-                            ticket->handoff.dequeuedUs = rt::monotonicUs();
+                        if (canDequeue) {
+                            p = std::move(sourceBox.queue.front().frame);
+                            ticket = std::move(sourceBox.queue.front().ticket);
+                            sourceBox.queue.pop_front();
+                            if (ticket)
+                                ticket->handoff.dequeuedUs = rt::monotonicUs();
+                        }
                     }
                     nextSample = sourceBox.nextSample;
                 }
@@ -949,8 +967,29 @@ void Session::Impl::execute(Config c) {
                 }
                 now = rt::monotonicUs();
                 if (publishDue) {
-                    publish(&engine);
+                    const auto snapshot = publish(&engine);
                     nextPublish = now + 100000;
+                    // 有限波形源可能因满邮箱而无法到达 EOF。按 EP 首发分片的结算进度
+                    // 检查停滞，让仍在慢速发送大帧的回放继续推进。
+                    const auto attempts =
+                        snapshot->engine.modules[EpModule - 1].originalPlanLateness.count;
+                    const bool epProgressed = attempts != lastEpAttempts;
+                    // 自然结束后，只要 EP 首发仍在推进，就给已构建的最后几帧留出排空时间。
+                    if (finiteTimedEp && !finishing && stopAt != UINT64_MAX && epProgressed)
+                        stopAt = now + drainLimitUs;
+                    if (finiteTimedEp && !finishing && !engine.canSubmit(EpModule) &&
+                        !sources[EpModule - 1].empty(ringPath)) {
+                        if (!epBlockedSince || epProgressed)
+                            epBlockedSince = now;
+                        else if (now - epBlockedSince >= drainLimitUs) {
+                            local.endedReason = "ep_backpressure_timeout";
+                            local.error =
+                                "Timed EP input blocked with no initial fragment progress for 2 seconds";
+                            break;
+                        }
+                    } else
+                        epBlockedSince = 0;
+                    lastEpAttempts = attempts;
                 }
                 const bool done = sources[0].done && sources[1].done &&
                                   (finishing || c.ndiEnabled || c.epEnabled ||
@@ -963,14 +1002,8 @@ void Session::Impl::execute(Config c) {
                 if (done && engine.nextDueUs() == UINT64_MAX && !udp->inFlight() &&
                     !hasStatus.load(std::memory_order_acquire)) {
                     bool empty = true;
-                    for (auto &box : sources) {
-                        if (ringPath)
-                            empty = empty && box.read.load() == box.write.load();
-                        else {
-                            std::lock_guard<std::mutex> lock(box.mutex);
-                            empty = empty && box.queue.empty();
-                        }
-                    }
+                    for (auto &box : sources)
+                        empty = empty && box.empty(ringPath);
                     // 源线程结束且已接纳工作排空后，再保留 100 毫秒反馈宽限期，
                     // 以便接收端发回最后的缺片请求。
                     if (empty) {

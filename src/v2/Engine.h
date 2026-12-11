@@ -75,15 +75,17 @@ struct Ledger {
 
 struct ModuleStats {
     std::uint64_t accepted = 0;//发送引擎接纳并放进缓存的帧数。帧一入缓存就计数。
+    std::uint64_t ingressRejectedFrames = 0; // 四个槽均有首发分片待提交时，入槽前拒收的新帧数。
+    std::uint64_t ingressRejectedFragments = 0; // 上述拒收帧包含的首发分片总数。
     std::uint64_t initialComplete = 0;//所有分片都在首轮发送中取得本地成功结果的帧数。即使首发超期，也可以计入。
-    std::uint64_t initialIncomplete = 0;//首轮发送未能让所有分片成功的帧数，包括分片发送失败、注入丢弃，以及首发途中被淘汰或停止的帧。后续补发成功也保留原来的首发结论。
+    std::uint64_t initialIncomplete = 0;//已接纳帧中首发不完整的帧数，包括分片发送失败、注入丢弃和首发中途停止。后续补发成功也保留原来的首发结论。
     std::uint64_t deadlineMisses = 0;//首发流程走到结算时，从 sampleUs 到最后一次首发结果的耗时超过限值的帧数。NDI 限值 15 ms，EP 18 ms。首发完整和不完整的帧都可能超期。
     std::uint64_t datagrams = 0;//本地发送成功的 DATA 报文总数，包含首发、补发和故障注入产生的重复包。
     std::uint64_t bytes = 0;//上述报文的字节数之和，计入 V2 头、分片数据和包尾 CRC
     std::uint64_t retransmissions = 0;//本地发送成功的 NACK 补发报文数
     std::uint64_t sendErrors = 0;//传输层报告发送失败的 DATA 报文数
     std::uint64_t unsentAtStop = 0;//停止发送时，还未提交给传输层的首发分片数
-    std::uint64_t unsentEvicted = 0;//帧被缓存淘汰时，还未提交给传输层的首发分片数
+    std::uint64_t unsentEvicted = 0;//帧被缓存淘汰时尚未提交的首发分片数，启用首发保护后应为零
     std::uint64_t retryCancelled = 0;//因帧被缓存淘汰或发送停止而撤销的补发任务数
     std::uint64_t nacks = 0;//成功解码并归属本模块的 NACK 报文数。随后查不到帧或校验下标失败，也已计入
     std::uint64_t invalidNacks = 0;//找到缓存帧后，请求中的分片下标超出该帧实际片数的 NACK 报文数。解码阶段失败的报文由全局 invalidFeedback 统计。
@@ -346,8 +348,10 @@ class Engine {
   public:
     // 校验配置，用配置和当前链路速率计算初始发送预算。
     explicit Engine(Config, unsigned liveLinkMbps = 0);
-    // 接纳已编码的帧，按模块入缓存。缓存满时淘汰该模块最早接纳的帧。
-    void submit(PreparedPtr, FrameHandoff handoff = {});
+    // 检查指定模块能否接纳一帧，供允许等待的生产路径在取帧前查询。
+    bool canSubmit(std::uint8_t moduleId) const;
+    // 缓存已满时优先退役最早已提交全部首发分片的帧。四槽均有首发待提交时，计入拒收并返回 false。
+    bool submit(PreparedPtr, FrameHandoff handoff = {});
     // 把已确认的状态编码为单个 STATUS 包并入队。接纳后分配序号并返回 true。
     bool submitStatus(Bytes, std::uint64_t confirmedAtUs);
     // 处理已通过来源检查的 NACK，核对缓存帧和分片下标后，按分片去重并排队补发。
@@ -387,7 +391,7 @@ class Engine {
         bool duplicatePending = false; // 是否有一个故障注入产生的重复包待发。
         std::uint16_t duplicateIndex = 0; // 待发重复包对应的分片下标。
         std::set<std::uint16_t> pendingRetries; // 本帧已排队或在途的补发下标，用于合并重复请求。
-        bool finalized = false; // 整帧首发是否已结算，包括因淘汰或停止而中断的情况。
+        bool finalized = false; // 整帧首发是否已结算，包括停止时中断首发的情况。
         bool yieldedToNdi = false; // 本 EP 帧在首发过程中是否已给单包 NDI 让行一次。
         std::uint64_t firstAttemptUs = 0; // 首片实际开始尝试发送的时刻。
         DispatchCounts countsAtSubmit; // 接纳本帧时的调度计数，用于计算首片尝试前穿插的调度次数。
@@ -434,8 +438,12 @@ class Engine {
 
     Config config_; // 构造时取得的引擎配置，包含跟踪和故障注入选项。
     unsigned rate_; // 当前调度使用的有效速率预算，单位 Mbps。
-    // 按模块存放的成员以下标 0、1 对应 NDI、EP。每路缓存最多保留最近接纳的四帧。
-    std::array<std::deque<std::shared_ptr<Slot>>, 2> caches_;
+    // 每个模块按接纳顺序保留至多四帧，同时用于首发调度和查找补发数据。
+    using ModuleCache = std::deque<std::shared_ptr<Slot>>;
+    static constexpr std::size_t CacheCapacity = 4;
+    std::array<ModuleCache, 2> caches_;
+    std::size_t unsubmittedFragments(const Slot &) const;
+    ModuleCache::const_iterator oldestRetirable(const ModuleCache &) const;
     std::array<ModuleStats, 2> stats_; // 各模块的累计计数和首发成功帧账本。
     std::array<TimingHistogram, 2> duration_; // 首发全部成功的帧从实际采样到末片结算的耗时直方图。
     std::array<TimingHistogram, 2> gaps_; // 同一模块相邻首发的实际开始间隔，排除注入丢弃。
@@ -490,7 +498,7 @@ class Engine {
 
     // 所有首发尝试结算后，判定整帧首发结果、截止时间和跟踪记录。
     void finalize(Slot &, std::uint64_t ended);
-    // 处理淘汰或停止导致的首发中断，撤销槽内待发重复包和待补发下标。
+    // 处理缓存退役或停止，撤销槽内待发重复包和待补发下标。
     void cancel(Slot &, bool stopping);
     // 按延迟评分维护容量固定的报文事件明细。
     void recordEvent(const PacketEvent &);

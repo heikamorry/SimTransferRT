@@ -189,6 +189,34 @@ void testDelayedCompletion() {
                     span->ownCallUs == transport.observed - p.callStartUs,
                 "submission return cannot replace a late or already-observed completion endpoint");
     }
+
+    for (const bool lastFragment : {false, true}) {
+        Engine full(Config{});
+        require(full.submit(make(EpModule, 1, lastFragment ? 1 : rt::PayloadStep + 1)),
+                "admit original frame");
+        for (unsigned id = 2; id <= 4; ++id)
+            require(full.submit(make(EpModule, id, 1)), "fill the remaining EP slots");
+        std::uint64_t now = 1000;
+        auto time = [&] { return now; };
+        transport.ready = false;
+        transport.outcome = rt::SendDisposition::Complete;
+        require(full.stepTransport(now, transport, time) && transport.inFlight() == 1,
+                "first original is pending in the transport");
+        require(full.canSubmit(EpModule) == lastFragment &&
+                    full.submit(make(EpModule, 5, 1)) == lastFragment,
+                "retire a pending frame only when its last original is in flight");
+        transport.ready = true;
+        for (unsigned tick = 0; tick < 8 && (full.pendingInitial() || transport.inFlight()); ++tick) {
+            now += 1000;
+            transport.observed = now;
+            full.stepTransport(now, transport, time);
+        }
+        const auto stats = full.snapshot().modules[1];
+        require(!transport.inFlight() && !full.pendingInitial() && stats.initialComplete == stats.accepted &&
+                    stats.accepted == (lastFragment ? 5u : 4u) && !stats.initialIncomplete &&
+                    !stats.unsentEvicted && stats.ingressRejectedFrames == (lastFragment ? 0u : 1u),
+                "asynchronous completion accounts every admitted frame exactly once");
+    }
 }
 
 void testBudget() {
@@ -220,20 +248,21 @@ void testBudget() {
     }
 }
 
-// 将缓存推到淘汰边界后停止引擎，检查未发分片与不能再兑现的补发请求如何记账。
+// 四个未发送完的帧占满缓存。拒收的第五帧、停止时未发送的分片及取消的补发分别计数。
 void testCacheStopAndLate() {
     Config c;
     Engine e(c);
-    for (unsigned i = 0; i < 5; ++i)
-        e.submit(make(1, i));
-    require(e.snapshot().modules[0].cacheHighWater == 4, "four-frame bound");
+    for (unsigned i = 0; i < 4; ++i)
+        require(e.submit(make(1, i)), "admit four original frames");
+    require(!e.canSubmit(NdiModule) && !e.submit(make(1, 4)) && e.canSubmit(EpModule),
+            "full NDI cache rejects a new NDI frame independently of EP");
     Nack n;
     n.moduleId = 1;
     n.frameId = 0;
     n.indices = {0};
     auto d = encodeNack(n);
     e.feedback(d.bytes.data(), d.size, 1000);
-    require(e.snapshot().modules[0].cacheMisses == 1, "old cache eviction");
+    require(e.snapshot().modules[0].requestedFragments == 1, "oldest admitted NDI is repairable");
     std::uint64_t now = 100000;
     e.step(
         now,
@@ -247,8 +276,86 @@ void testCacheStopAndLate() {
             "original plan not moved after stall");
     e.stop();
     auto m = e.snapshot().modules[0];
-    require(m.initialIncomplete == 5, "all incomplete accounted");
-    require(m.unsentEvicted == 2 && m.unsentAtStop == 7, "unsent counted");
+    require(m.accepted == 4 && m.cacheHighWater == 4 && m.initialIncomplete == 4 &&
+                m.ingressRejectedFrames == 1 && m.ingressRejectedFragments == 2,
+            "rejection is separate from admitted originals");
+    require(m.unsentEvicted == 0 && m.unsentAtStop == 7 && m.retryCancelled == 1,
+            "stop accounts admitted unsent fragments and queued repair");
+}
+
+void testEpProgressUnderOverload() {
+    Engine engine(Config{});
+    std::uint64_t now = 1000;
+    auto sendOne = [&](unsigned frameId, unsigned fragmentIndex) {
+        auto send = [&](const std::uint8_t *bytes, std::size_t size) {
+            const auto p = decodeData(bytes, size);
+            require(p.frameId == frameId && p.fragmentIndex == fragmentIndex && !p.retransmission,
+                    "all original fragments stay in order during overload and recovery");
+            return true;
+        };
+        require(engine.step(now, send, [&] { return now; }), "original must progress");
+        now += 1000;
+    };
+
+    constexpr unsigned slowFrameBytes = 204800;
+    const auto fragments = rt::fragmentCount(slowFrameBytes);
+    require(engine.submit(make(EpModule, 1, slowFrameBytes)), "admit long EP frame");
+    for (unsigned id = 2; id <= 4; ++id)
+        require(engine.submit(make(EpModule, id, 1)), "fill EP cache");
+    unsigned rejected = 0;
+    for (unsigned index = 0; index < fragments; ++index) {
+        // 每毫秒发送一片。每 20 ms 又有一帧到达，首帧会跨越多次新帧入槽尝试。
+        if (index && index % 20 == 0) {
+            require(!engine.canSubmit(EpModule) && !engine.submit(make(EpModule, 5 + rejected)),
+                    "protect long partial original from newer EP frames");
+            ++rejected;
+        }
+        sendOne(1, index);
+    }
+    const auto nextId = 5 + rejected;
+    require(engine.canSubmit(EpModule) && engine.submit(make(EpModule, nextId, 1)),
+            "admission resumes as soon as the long original finishes");
+    for (unsigned id = 2; id <= 4; ++id)
+        sendOne(id, 0);
+    sendOne(nextId, 0);
+    const auto stats = engine.snapshot().modules[1];
+    require(rejected > 1 && stats.cacheHighWater == 4 && stats.ingressRejectedFrames == rejected &&
+                stats.ingressRejectedFragments == 2 * rejected && stats.accepted == 5 &&
+                stats.initialComplete == 5 && !stats.unsentEvicted && !engine.pendingInitial(),
+            "sustained overload has bounded storage, exact counters and complete originals");
+}
+
+void testCompletedCacheRetention() {
+    Engine engine(Config{});
+    std::uint64_t now = 1000;
+    auto clock = [&] { return now; };
+    auto request = [&](unsigned frameId) {
+        const auto nack = encodeNack({EpModule, frameId, {0}});
+        engine.feedback(nack.bytes.data(), nack.size, now);
+    };
+    for (unsigned id = 0; id < 4; ++id) {
+        require(engine.submit(make(EpModule, id, 1)) &&
+                    engine.step(now, [](auto *, auto) { return true; }, clock),
+                "complete each original while retaining four repair slots");
+        now += 1000;
+    }
+    request(0);
+    require(engine.submit(make(EpModule, 4, 1)), "fifth admission retires oldest completed frame");
+    request(0);
+    request(1);
+    require(engine.step(now, [](auto *, auto) { return true; }, clock), "send latest original");
+    now += 1000;
+    auto sendRetry = [](const std::uint8_t *bytes, std::size_t size) {
+        const auto p = decodeData(bytes, size);
+        require(p.frameId == 1 && p.fragmentIndex == 0 && p.retransmission,
+                "second-oldest original remains available for repair");
+        return true;
+    };
+    require(engine.step(now, sendRetry, clock), "emit surviving repair");
+    const auto stats = engine.snapshot().modules[1];
+    require(stats.nacks == 3 && stats.cacheMisses == 1 && stats.retryCancelled == 1 &&
+                stats.retransmissions == 1 && stats.cacheHighWater == 4 && !stats.ingressRejectedFrames,
+            "only the retired completed frame causes a miss and cancels its queued repair");
 }
 
 void testPreflight() {
@@ -1164,6 +1271,8 @@ int main() {
         testDelayedCompletion();
         testBudget();
         testCacheStopAndLate();
+        testEpProgressUnderOverload();
+        testCompletedCacheRetention();
         testPreflight();
 #ifdef __linux__
         testLinuxLink();

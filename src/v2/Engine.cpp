@@ -3,6 +3,7 @@
 #include "protocol/PacketCodec.h"
 #include "core/SamplingClock.h"
 #include <algorithm>
+#include <bitset>
 #include <limits>
 #include <string_view>
 
@@ -189,12 +190,13 @@ bool Engine::submit(PreparedPtr p, FrameHandoff handoff) {
         }
         const auto &old = *retired;
         cancel(*old, false);
-        // 按帧槽匹配旧帧的补发任务。remove_if 将保留项前移，erase 删除余下的尾部区间。
-        retries_.erase(std::remove_if(retries_.begin(), retries_.end(),
-                                      [&](const Retry &r) {
-                                          return r.slot == old;
-                                      }),
-                       retries_.end());
+        for (auto *queue : {&retries_, &earlyRetries_}) {
+            queue->erase(std::remove_if(queue->begin(), queue->end(),
+                                        [&](const Retry &r) { return r.slot == old; }),
+                         queue->end());
+        }
+        if (earlyRetries_.empty())
+            retryPriorityRun_ = 0;
         cache.erase(retired);
     }
 
@@ -313,33 +315,68 @@ void Engine::feedback(const std::uint8_t *p, std::size_t n, std::uint64_t now) {
 
         // 累计通过下标校验的请求片数，其中也包含稍后因重复或队满而跳过的请求。
         m.requestedFragments += nack.indices.size();
+        auto &slot = **it;
+        const auto total = slot.p->payload->packets.size();
+        const auto attempted = total - unsubmittedFragments(slot);
+        const bool reverse = config_.faults.reverseInitial && nack.moduleId == config_.faultModule;
+        const auto beforeInitial = [&](std::uint16_t index) {
+            return (reverse ? total - 1 - index : index) >= attempted;
+        };
+        // 入队前就检查已有任务。同一 NACK 内的重复下标不代表收到了第二次反馈。
+        if (config_.prioritizeRetries && !slot.repeatedAfterInitial && !slot.pendingRetries.empty()) {
+            slot.repeatedAfterInitial =
+                std::any_of(nack.indices.begin(), nack.indices.end(), [&](auto index) {
+                    return !beforeInitial(index) && slot.pendingRetries.count(index);
+                });
+        }
+        // 大帧暂时停顿也可能触发接收端尾部 NACK。这些请求仍会补发，但不能长期挡住
+        // 已经尝试首发的缺片。若首发后再次请求同一片，保留首次请求的时间并提升任务。
+        std::bitset<(rt::MaxFrameBytes + rt::PayloadStep - 1) / rt::PayloadStep> promote;
         for (auto index : nack.indices) {
-            // it 是缓存迭代器。*it 引用缓存中的共享指针，**it 引用该指针管理的帧槽。
-            auto &slot = **it;
+            const bool early = beforeInitial(index);
 
             // 集合包含本帧已排队或在途的补发片号。片号已登记时，将本次请求计为重复。
             if (slot.pendingRetries.count(index)) {
                 ++m.duplicatePending;
+                if (!early && !earlyRetries_.empty())
+                    promote.set(index);
                 continue;
             }
 
             // 两个模块共用一个最多容纳 4096 条任务的补发队列。队满时拒收当前分片请求。
-            if (retries_.size() >= 4096) {
+            if (retries_.size() + earlyRetries_.size() >= 4096) {
                 ++m.retryQueueDrops;
                 continue;
             }
 
             // 登记单个待补发片号供后续去重，再将帧槽共享指针、分片下标和请求时刻一并入队。
             slot.pendingRetries.insert(index);
-            retries_.push_back({*it, index, now});
+            auto &queue = config_.prioritizeRetries && early ? earlyRetries_ : retries_;
+            queue.push_back({*it, index, now});
+            if (early)
+                ++m.retryQueuedBeforeInitial;
+        }
+
+        // 每个 NACK 最多遍历一次低优先级队列处理提升。已在途的任务不在队列中。
+        if (!earlyRetries_.empty() && promote.any()) {
+            const auto upgrade = [&](const Retry &r) {
+                if (r.slot != *it || !promote.test(r.index))
+                    return false;
+                retries_.push_back(r);
+                ++m.retryPromoted;
+                return true;
+            };
+            const auto tail = std::remove_if(earlyRetries_.begin(), earlyRetries_.end(), upgrade);
+            earlyRetries_.erase(tail, earlyRetries_.end());
+            if (earlyRetries_.empty())
+                retryPriorityRun_ = 0;
         }
 
         // 只统计队列中属于本模块的待发补发任务，再更新该模块的历史峰值。
         // 补发提交给传输层后即出队，片号在发送结算时才从 pendingRetries 中移除。
-        const auto modulePending =
-            std::count_if(retries_.begin(), retries_.end(), [&](const Retry &r) {
-                return r.slot->p->moduleId == nack.moduleId;
-            });
+        const auto sameModule = [&](const Retry &r) { return r.slot->p->moduleId == nack.moduleId; };
+        const auto modulePending = std::count_if(retries_.begin(), retries_.end(), sameModule) +
+                                   std::count_if(earlyRetries_.begin(), earlyRetries_.end(), sameModule);
         m.retryHighWater = std::max<std::uint64_t>(m.retryHighWater, modulePending);
     } catch (const ProtocolError &) {
         // 报文解码失败记入全局无效反馈数，命中缓存后的下标校验错误由内层按模块统计。
@@ -392,7 +429,7 @@ std::uint64_t Engine::nextDueUs() const {
 
     // STATUS、首发相关任务和补发都排空时，用 UINT64_MAX 表示暂无发包时刻。
     // 发送线程仍会等待新工作，或按反馈轮询等其他期限唤醒。
-    if (statuses_.empty() && !pendingInitial() && retries_.empty())
+    if (statuses_.empty() && !pendingInitial() && retries_.empty() && earlyRetries_.empty())
         return UINT64_MAX;
 
     // 将实际限速门槛换成微秒，向上取整到第一个达到门槛的整微秒时刻。
@@ -692,6 +729,8 @@ bool Engine::stepInternal(
     std::shared_ptr<Slot> selected;
     std::uint16_t index = 0;
     bool retry = false;
+    bool earlyRetry = false;
+    bool preserveOlderFrame = false;
     bool status = false;
     bool duplicate = false;
     std::uint64_t requested = 0;
@@ -732,8 +771,20 @@ bool Engine::stepInternal(
                         ? selected->p->payload->packets.size() - 1 - selected->next
                         : selected->next);
             anchor = selected->p->plannedSampleUs;
-        } else if (!retries_.empty()) {
-            const auto &r = retries_.front();
+        } else if (!retries_.empty() || !earlyRetries_.empty()) {
+            // 只改变补发内部次序。两类同时积压时，连续优先服务的次数有上限。
+            earlyRetry = !earlyRetries_.empty() &&
+                         (retries_.empty() || retryPriorityRun_ >= MaxPriorityRun);
+            if (!earlyRetry && !earlyRetries_.empty()) {
+                const auto &tail = *earlyRetries_.front().slot;
+                const auto &gap = *retries_.front().slot;
+                // 未收到老帧的后续确认时，提前请求可能是唯一一次有效反馈。
+                // 同路新帧先收齐会推进接收端的最新帧，导致稍后收齐的老帧无法消费。
+                preserveOlderFrame = !tail.repeatedAfterInitial && tail.p->moduleId == gap.p->moduleId &&
+                                     rt::newerId(gap.p->frameId, tail.p->frameId);
+                earlyRetry = preserveOlderFrame;
+            }
+            const auto &r = (earlyRetry ? earlyRetries_ : retries_).front();
             selected = r.slot;
             index = r.index;
             retry = true;
@@ -781,6 +832,15 @@ bool Engine::stepInternal(
     // 同步成功或失败已经有返回时刻。仅在开启跟踪且首发仍在途时额外读钟，区分提交耗时和等待完成的耗时。
     const auto submitReturn =
         traceOriginal && disposition == SendDisposition::Pending ? clock() : end;
+    // 只观察正常单包首发。扣除计划等待及采集、构帧造成的晚就绪。
+    if (!senderTiming_.counts.empty() && !status && !retry && !duplicate && !dropped &&
+        selected->p->payload->packets.size() == 1) {
+        const auto &p = *selected->p;
+        const auto earliest = std::max(plan, p.readyUs);
+        const auto cpu = runner_detail::processorIndex();
+        if (p.sampleUs < p.plannedSampleUs + 1000)
+            senderTiming_.record(cpu, p.plannedSampleUs, start > earliest ? start - earliest : 0, cpu);
+    }
     // 报文字节数已包含应用头和 CRC，再加 66 字节的线路开销并换算为位。以速率为分母推进节拍，
     // 可保留亚微秒余量。
     const auto cost = (packet.size + 66) * 8ULL;
@@ -790,8 +850,23 @@ bool Engine::stepInternal(
     const auto actual = start * rate_;
     const std::uint64_t floor = actual > cost ? actual - cost : 0;
     allowedTick_ = std::max(allowedTick_, floor) + cost;
-    if (retry)
-        retries_.pop_front();
+    if (retry) {
+        // 传输层拒绝本次提交时在上方直接返回，队列、去重下标和公平性计数均不推进。
+        auto &stats = stats_[module - 1];
+        if (earlyRetry) {
+            ++stats.retryEarlyServed;
+            if (preserveOlderFrame)
+                ++stats.retryOlderFrameServed;
+            retryPriorityRun_ = 0;
+            earlyRetries_.pop_front();
+        } else {
+            if (!earlyRetries_.empty()) {
+                ++stats.retryPriorityPasses;
+                ++retryPriorityRun_;
+            }
+            retries_.pop_front();
+        }
+    }
     Dispatch dispatch{selected,  index,  retry, status,   duplicate, dropped,  packet.size,
                       requested, anchor, plan,  adjusted, start,     callStart, submitReturn};
     if (disposition == SendDisposition::Pending)
@@ -809,8 +884,9 @@ void Engine::finishDispatch(const Dispatch &dispatch, bool success, std::uint64_
     if (config_.fragmentTrace && !status && !retry && !duplicate)
         recordFragment(*selected, {index, plan, adjusted, start, callStart, dropped ? 0 : submitReturn,
                                    end, 0, !dropped, success, pendingCompletion});
+    // 全局峰值只需上一包和当前包。复用已有时刻，不额外读钟，不保留载荷。
     GapPacket current;
-    if (config_.fragmentTrace && !dropped) {
+    if (!dropped) {
         current = {static_cast<std::uint8_t>(module),
                    status ? statuses_.front().sequence : selected->p->frameId,
                    index,
@@ -822,7 +898,11 @@ void Engine::finishDispatch(const Dispatch &dispatch, bool success, std::uint64_
                    start,
                    end,
                    success};
-        if (module == NdiModule) {
+        if (!status) {
+            current.plannedSampleUs = selected->p->plannedSampleUs;
+            current.sampleUs = selected->p->sampleUs;
+        }
+        if (config_.fragmentTrace && module == NdiModule) {
             // 补发可能引用首发跟踪早已结束的帧，因此不能覆盖原有首发记录。
             const auto *span = selected->fragmentTrace ? selected->fragmentTrace.get()
                                                        : selected->finishedSpan.get();
@@ -834,7 +914,7 @@ void Engine::finishDispatch(const Dispatch &dispatch, bool success, std::uint64_
         if (!status && !retry && !duplicate) {
             current.readyUs = selected->p->readyUs;
             current.callStartUs = callStart;
-            current.submitReturnUs = submitReturn;
+            current.submitReturnUs = config_.fragmentTrace ? submitReturn : 0;
         }
     }
     // 最差间隔使用刚送入直方图的同一段时间。并列时保留先出现的一对，即使首个有效间隔为零。
@@ -844,16 +924,45 @@ void Engine::finishDispatch(const Dispatch &dispatch, bool success, std::uint64_
         if (!worst.current.kind || deviation > worst.deviationUs)
             worst = {previousGapPacket_[scope], current, gap, expected, deviation};
     };
-    if (lastGlobalStart_ && !dropped) {
-        const auto gap = start - lastGlobalStart_;
-        const auto expected = plan >= lastGlobalPlan_ ? plan - lastGlobalPlan_ : 0;
+    // 只把相邻两个单包 DATA 首发和采样时刻直接关联。状态、重试、重复以及分片另计。
+    GapKind kind = GapKind::Auxiliary;
+    if (retry)
+        kind = GapKind::Retry;
+    else if (!status && !duplicate)
+        kind = selected->p->payload->packets.size() == 1 ? GapKind::Single : GapKind::Fragment;
+    const bool sampleLate = kind == GapKind::Single &&
+                            selected->p->sampleUs >= selected->p->plannedSampleUs &&
+                            selected->p->sampleUs - selected->p->plannedSampleUs >= 1000;
+    const auto &previous = previousGapPacket_[0];
+    if (previous.startUs && !dropped) {
+        const auto gap = start - previous.startUs;
+        const auto expected = plan >= previous.planUs ? plan - previous.planUs : 0;
         const auto dev = absDiff(gap, expected);
         globalGaps_.add(gap);
         globalDeviation_.add(dev, 999);
         if (dev >= 1000) {
             ++globalViolations_;
+            if (gap > expected)
+                ++gapBreakdown_.stretched;
+            else
+                ++gapBreakdown_.compressed;
+            if (kind != GapKind::Single || lastGapKind_ != GapKind::Single) {
+                ++gapBreakdown_.otherPairs;
+                if (kind == GapKind::Auxiliary || lastGapKind_ == GapKind::Auxiliary)
+                    ++gapBreakdown_.statusOrDuplicate;
+                else if (kind == GapKind::Retry && lastGapKind_ == GapKind::Retry)
+                    ++gapBreakdown_.retryToRetry;
+                else if (lastGapKind_ == GapKind::Retry)
+                    ++gapBreakdown_.retryToInitial;
+                else if (kind == GapKind::Retry)
+                    ++gapBreakdown_.initialToRetry;
+                else
+                    ++gapBreakdown_.fragmentedInitials;
+            } else if (sampleLate || lastSampleLate_)
+                ++gapBreakdown_.withLateSample;
+            else
+                ++gapBreakdown_.withoutLateSample;
             if (config_.fragmentTrace && globalGapViolationPairs_.size() < MaxGlobalGapViolationPairs) {
-                const auto &previous = previousGapPacket_[0];
                 globalGapViolationPairs_.push_back({previous, current, gap, expected, dev});
                 if (previous.moduleId == EpModule && std::string_view(previous.kind) == "data") {
                     auto &slot = *lastEpDataSlot_;
@@ -866,19 +975,18 @@ void Engine::finishDispatch(const Dispatch &dispatch, bool success, std::uint64_
                 }
             }
         }
-        if (config_.fragmentTrace)
-            retainGap(0, gap, expected, dev);
+        retainGap(0, gap, expected, dev);
     }
     if (!dropped) {
-        lastGlobalStart_ = start;
-        lastGlobalPlan_ = plan;
+        previousGapPacket_[0] = current;
+        lastGapKind_ = kind;
+        lastSampleLate_ = sampleLate;
         if (config_.fragmentTrace) {
             // 暂时保留上一 EP 帧，直到观察到它和后继包的实际间隔。
             // 当前帧的连续分片无需重复取得共享引用。
             if (module == EpModule && !retry && !duplicate && selected.get() != lastEpDataSlot_.get() &&
                 globalGapViolationPairs_.size() < MaxGlobalGapViolationPairs)
                 lastEpDataSlot_ = selected;
-            previousGapPacket_[0] = current;
         }
     }
     PacketEvent event;
@@ -994,12 +1102,15 @@ void Engine::stop() {
         for (auto &s : c)
             cancel(*s, true);
     retries_.clear();
+    earlyRetries_.clear();
+    retryPriorityRun_ = 0;
     statusCancelled_ += statuses_.size();
     statuses_.clear();
 }
 
 EngineSnapshot Engine::snapshot() const {
     EngineSnapshot s;
+    s.senderTiming = senderTiming_;
     s.modules = stats_;
     s.effectiveMbps = rate_;
     s.nextStatusSequence = nextStatus_;
@@ -1020,6 +1131,7 @@ EngineSnapshot Engine::snapshot() const {
     s.invalidFeedback = invalidFeedback_;
     s.sourceRejected = sourceRejected_;
     s.globalGapViolations = globalViolations_;
+    s.gapBreakdown = gapBreakdown_;
     s.rateChanges = rateChanges_;
     s.globalPacketGaps = globalGaps_.summary();
     s.globalPacketGapDeviation = globalDeviation_.summary();
@@ -1034,6 +1146,8 @@ EngineSnapshot Engine::snapshot() const {
         s.worstPacketGaps = worstPacketGaps_;
         s.globalGapViolationPairs = globalGapViolationPairs_;
         s.gapPreviousEpFrames = gapPreviousEpFrames_;
+    } else {
+        s.worstPacketGaps[0] = worstPacketGaps_[0];
     }
     for (std::size_t i = 0; i < fragmentSpanHistograms_.size(); ++i)
         s.fragmentSpanDistribution[i] = fragmentSpanHistograms_[i].summary();

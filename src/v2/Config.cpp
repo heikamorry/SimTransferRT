@@ -54,6 +54,17 @@ unsigned effectiveMbps(const Config &c, unsigned liveLinkMbps) {
 }
 
 void validateConfig(const Config &c) {
+    const auto &options = c.scheduling;
+    if (options.cpu == CpuMode::Manual &&
+        !(options.allowedMask & (options.allowedMask - 1)))
+        throw std::invalid_argument("Manual CPU selection needs at least two logical processors");
+    if (options.lead == LeadMode::Fixed &&
+        (options.fixedNdiUs < 80 || options.fixedNdiUs > 4000 || options.fixedEpUs < 80 ||
+         options.fixedEpUs > 4000))
+        throw std::invalid_argument("Fixed NDI and EP leads must both be 80..4000 us");
+    if (options.lead != LeadMode::Environment &&
+        (c.sampleLeadCapExplicit || c.sampleLeadCapUs != 2000))
+        throw std::invalid_argument("Choose either a sampling lead mode or a legacy lead cap");
     if (c.sampleLeadCapUs < 80 || c.sampleLeadCapUs > 4000)
         throw std::invalid_argument("Sampling wake lead cap must be 80..4000 us"); //采样线程唤醒时间区间设定
     if (c.ndiHandoffGuardUs > 400)

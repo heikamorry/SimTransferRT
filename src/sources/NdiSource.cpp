@@ -22,12 +22,24 @@ class Simulation final : public INdiSource {
             throw ProtocolError("NDI source cancelled");
         tracker_.reset();
         counter_ = 0;
+        first_ = true;
         started_ = true;
     }
 
     SourceSample read(const HostClock &clock, const std::atomic<bool> &cancel) override {
         ready(started_, clock, cancel);
-        auto sample = tracker_.observe(generateSample(tools_, counter_), 0);
+        SourceSample sample;
+        sample.reply = generateSimulatedReply(tools_, counter_);
+        sample.bytes = encodeBx(sample.reply);
+        // 模拟源的工具列表固定，全部工具共享同一帧号和确定的轨迹。
+        // 只展开一次计数，无需再解码或复制上一帧。空工具回复只有第一次发生语义变化。
+        sample.toolTimes.reserve(tools_);
+        const auto observation = tracker_.observe(counter_);
+        for (const auto &tool : sample.reply.tools)
+            sample.toolTimes.push_back({tool.handle, observation, std::nullopt});
+        sample.newSourceFrame = tools_ != 0 && !observation.duplicate;
+        sample.semanticChange = first_ || sample.newSourceFrame;
+        first_ = false;
         counter_ += 8;
         sample.hostReadyUs = clock();
         return sample;
@@ -54,8 +66,9 @@ class Simulation final : public INdiSource {
     std::size_t tools_;
     unsigned hz_;
     std::uint32_t counter_ = 0;
+    bool first_ = true;
     bool started_ = false;
-    SampleTracker tracker_;
+    CounterTracker tracker_;
 };
 
 // 回放源重复已经提供的完整回复，保留其中的设备计数，便于观察查询频率与新样本频率的区别。

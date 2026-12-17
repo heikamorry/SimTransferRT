@@ -5,6 +5,7 @@
 #endif
 #include "ui/MedicalBackdrop.h"
 #include "ui/NdiStatusPanel.h"
+#include "ui/SchedulingDialog.h"
 #include "ui/WaveView.h"
 #include "sources/EpReplayChunk.h"
 #include "v2/Runner.h"
@@ -27,6 +28,7 @@
 #include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonArray>
@@ -385,6 +387,9 @@ struct V2Window::Impl {
     QCheckBox *overload = nullptr;
     QPushButton *start = nullptr;
     QPushButton *stop = nullptr;
+    QPushButton *schedulingButton = nullptr;
+    QLabel *schedulingStatus = nullptr;
+    v2::SchedulingOptions scheduling;
     QPushButton *receive = nullptr;
     QPushButton *post = nullptr;
     QLabel *budget = nullptr;
@@ -666,9 +671,35 @@ QWidget *V2Window::createSendPage() {
     p_->stop->setEnabled(false);
     actions->addWidget(p_->start);
     actions->addWidget(p_->stop);
+    p_->schedulingButton = new QPushButton(QStringLiteral("采样与调度…"));
+    p_->schedulingButton->setObjectName("v2Scheduling");
+    p_->schedulingButton->setMinimumHeight(36);
+    actions->addWidget(p_->schedulingButton);
     p_->runState = new QLabel(QStringLiteral("就绪"));
     actions->addWidget(p_->runState);
-    actions->addStretch();
+    p_->schedulingStatus = new QLabel;
+    p_->schedulingStatus->setObjectName("v2SchedulingStatus");
+    p_->schedulingStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    p_->schedulingStatus->setWordWrap(true);
+    actions->addWidget(p_->schedulingStatus, 1);
+    connect(p_->schedulingButton, &QPushButton::clicked, this, [this] {
+        auto *dialog = new ui::SchedulingDialog(this, p_->scheduling);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dialog, &QDialog::accepted, this, [this, dialog] {
+            if (p_->sending)
+                return;
+            const auto s = dialog->options();
+            p_->scheduling = s;
+            const auto cpu = s.cpu == v2::CpuMode::Manual ? QStringLiteral("手动选核") :
+                             s.cpu == v2::CpuMode::System ? QStringLiteral("系统调度") :
+                                                           QStringLiteral("自动选核");
+            const auto lead = s.lead == v2::LeadMode::Fixed ? QStringLiteral("固定余量") :
+                                                           QStringLiteral("自适应余量");
+            p_->schedulingStatus->setText(QStringLiteral("下次发送 · %1 · %2").arg(cpu, lead));
+            p_->schedulingStatus->setToolTip({});
+        });
+        dialog->open();
+    });
     sendLayout->addLayout(actions);
     auto *statusRow = new QHBoxLayout;
     p_->statusBody = line(QStringLiteral("ready"), "v2StatusBody");
@@ -1063,6 +1094,7 @@ V2Window::~V2Window() {
 
 v2::Config V2Window::selectedConfig() const {
     v2::Config c;
+    c.scheduling = p_->scheduling;
     c.fragmentTrace = p_->options.fragmentTrace;
     c.asioPooledHandler = p_->options.asioPooledHandler;
     c.linkMbps = p_->profile->currentData().toUInt();
@@ -1120,6 +1152,7 @@ void V2Window::updateNdiHandles(bool sourceChanged) {
 
 void V2Window::setSenderControlsLocked(bool locked) {
     p_->configBox->setEnabled(!locked);
+    p_->schedulingButton->setEnabled(!locked);
     p_->ndiStatusPanel->setModeLocked(locked);
     p_->start->setEnabled(!locked);
     p_->stop->setEnabled(locked);
@@ -1281,6 +1314,113 @@ void V2Window::presentSenderReport(const QJsonObject &report) {
     }
     p_->senderReport = report;
     const auto modules = report["modules"].toObject();
+    const auto placement = report["worker_placement"].toObject();
+    if (!placement.isEmpty()) {
+        const auto why = placement["reason"].toString();
+        const auto mode = placement["mode"].toString();
+        QString state = QStringLiteral("系统调度");
+        const bool rollback = placement["rollback"].toBool() || placement["invalid_request"].toBool();
+        bool failed = false, active = false, external = false;
+        for (const auto *worker : {"sender", "ndi", "ep"}) {
+            const auto status = placement[worker].toObject()["status"].toString();
+            failed |= status == "restore_failed";
+            active |= status == "soft_applied" || status == "applied";
+            external |= status == "externally_changed";
+        }
+        if (failed)
+            state = QStringLiteral("调度恢复失败");
+        else if (external)
+            state = QStringLiteral("外部调度");
+        else if (why == "timing_regression_at_end")
+            state = placement["profile"] == "reset" || placement["profile"] == "saved"
+                        ? QStringLiteral("下次恢复系统调度")
+                        : QStringLiteral("选核记录更新失败");
+        else if (why == "cooldown")
+            state = QStringLiteral("系统调度 · 冷却中");
+        else if (rollback)
+            state = active && !report["finished"].toBool() ? QStringLiteral("恢复系统调度中")
+                                                           : QStringLiteral("已恢复系统调度");
+        else if (mode == "manual")
+            state = QStringLiteral("手动选核");
+        else if (why == "switch_pending")
+            state = QStringLiteral("等待切换");
+        else if (why == "validating")
+            state = QStringLiteral("验证中 %1/2").arg(placement["validation_windows"].toInt());
+        else if (why == "verified")
+            state = QStringLiteral("选核已验证");
+        else if (why == "incomplete_trial")
+            state = QStringLiteral("选核未完成验证");
+        else if (why == "candidate_ready")
+            state = QStringLiteral("下次继续学习");
+        else if (why == "soft_selection" && placement["reused"].toBool())
+            state = QStringLiteral("已复用选核");
+        else if (!placement["excluded"].toString().isEmpty())
+            state = QStringLiteral("已自动选核");
+        else if (why == "learning" && !report["finished"].toBool())
+            state = QStringLiteral("自动学习 %1 s").arg(placement["observed_seconds"].toInt());
+        QStringList parts{state};
+        for (int i = 1; i <= 2; ++i) {
+            const auto wait = modules[QString::number(i)].toObject()["producer_wait"].toObject();
+            if (wait["lead_initial_us"].toInt())
+                parts << QStringLiteral("%1 %2 µs").arg(i == 1 ? "NDI" : "EP").arg(wait["lead_us"].toInt());
+        }
+        p_->schedulingStatus->setText(parts.join(QStringLiteral(" · ")));
+        static const QHash<QString, QString> reasons{
+            {"learning", QStringLiteral("仍在收集传输数据")},
+            {"candidate_ready", QStringLiteral("已记录观察结果，下次同类传输继续学习")},
+            {"switch_pending", QStringLiteral("等待目标线程在采样或发包空隙切换")},
+            {"validating", QStringLiteral("已切换，正在对比采样和发包间隔的超限率")},
+            {"verified", QStringLiteral("本次选核已通过两轮验证")},
+            {"incomplete_trial", QStringLiteral("本次传输结束前未完成两轮验证")},
+            {"switch_timeout", QStringLiteral("未能及时完成切换，已请求恢复系统调度")},
+            {"placement_failed", QStringLiteral("无法使用候选范围，已请求恢复系统调度")},
+            {"workload_changed", QStringLiteral("链路速率或传输条件已改变，原对照不再适用")},
+            {"topology_changed", QStringLiteral("可用处理器范围发生变化")},
+            {"counters_unavailable", QStringLiteral("无法持续获取处理器统计")},
+            {"monitor_unavailable", QStringLiteral("处理器监测不可用")},
+            {"cooldown", QStringLiteral("暂由系统调度，避免频繁切换")},
+            {"no_benefit", QStringLiteral("本轮选核未能降低超限次数，恢复系统调度")},
+            {"manual_mask", QStringLiteral("按指定的逻辑处理器范围运行")},
+            {"soft_selection", QStringLiteral("自动选核已生效")},
+            {"timing_regression", QStringLiteral("采样或发包间隔超限率增加")},
+            {"timing_regression_at_end", QStringLiteral("本轮结束复核发现间隔超限率明显上升")},
+            {"delivery_regression", QStringLiteral("发生跳采、首发超期或传输异常")},
+            {"no_stable_hotspot", QStringLiteral("暂无需要持续避开的处理器")},
+            {"too_few_cores", QStringLiteral("可用物理核心不足")},
+            {"hotspots_changed", QStringLiteral("处理器热点发生变化")},
+            {"external_cpu_sets", QStringLiteral("系统已有处理器分配")},
+            {"outside_allowed", QStringLiteral("指定编号超出可用范围")},
+            {"invalid_mask", QStringLiteral("处理器掩码无效")},
+            {"incomparable_run", QStringLiteral("本轮未用于学习")},
+            {"special_workload", QStringLiteral("当前运行模式不参与学习")},
+            {"default", QStringLiteral("由系统调度")}};
+        QStringList details{reasons.value(why, state)};
+        const auto target = placement["target_worker"].toString();
+        if (target == "ndi" || target == "ep")
+            details << QStringLiteral("本次调整对象为 %1 采样线程").arg(target.toUpper());
+        else if (target == "sender")
+            details << QStringLiteral("本次调整对象为 UDP 发送线程");
+        if (why == "cooldown")
+            details << reasons.value(placement["last_rollback"].toString());
+        if (placement["reused"].toBool())
+            details << QStringLiteral("启动时复用了上次验证的范围");
+        if (const auto count = placement["switches"].toInt(); count > 0)
+            details << QStringLiteral("传输中已切换 %1 次").arg(count);
+        if (!rollback && !failed && !external) {
+            const auto pending = placement["pending_excluded"].toString();
+            const auto excluded = placement["excluded"].toString();
+            const auto next = placement["next_excluded"].toString();
+            if (!pending.isEmpty())
+                details << QStringLiteral("准备避开（组号:编号） %1").arg(pending);
+            if (!excluded.isEmpty())
+                details << QStringLiteral("本次避开（组号:编号） %1").arg(excluded);
+            if (!next.isEmpty() && next != pending && next != excluded)
+                details << QStringLiteral("候选范围中避开（组号:编号） %1").arg(next);
+        }
+        if (placement["profile"] == "write_failed")
+            details << QStringLiteral("无法保存本轮学习记录。");
+        p_->schedulingStatus->setToolTip(details.join('\n'));
+    }
     p_->senderStats->setRowCount(2);
     const auto config = report["config"].toObject();
     const auto link = report["link_observation"].toObject();

@@ -1,5 +1,6 @@
 #pragma once
 #include "v2/Config.h"
+#include "v2/WorkerPlacement.h"
 #include "network/IUdpTransport.h"
 #include "protocol/V2PacketCodec.h"
 #include "core/Diagnostics.h"
@@ -93,6 +94,11 @@ struct ModuleStats {
     std::uint64_t requestedFragments = 0;//命中缓存且通过下标校验的 NACK 所请求的分片总数。在队列去重和容量检查之前累加。
     std::uint64_t retryQueueDrops = 0;//在命中缓存且通过下标校验又经过队列去重的NACK所请求的分片数
     std::uint64_t duplicatePending = 0;//同一帧的同一分片已有待处理的补发任务，因此被合并的重复请求数。
+    std::uint64_t retryQueuedBeforeInitial = 0; // 请求入队时，对应分片尚未尝试首发。
+    std::uint64_t retryPromoted = 0; // 首发后再次被请求，从较低优先级提升的任务。
+    std::uint64_t retryPriorityPasses = 0; // 两类补发均有积压时，优先调度的已尝试片数。
+    std::uint64_t retryEarlyServed = 0; // 从待首发时收到的请求中实际调度的片数。
+    std::uint64_t retryOlderFrameServed = 0; // 未见老帧再次确认缺片，为其保留的补发机会。
     std::uint64_t injectedDrops = 0;//故障注入逻辑主动丢弃的 DATA 报文数。这些报文在调用传输层之前被拦下。
     std::uint64_t samplingViolations = 0;//当前实现只将该字段初始化为 0。采样周期偏差由采样线程另行统计，报告字段是 sampling_deviation。
     std::uint64_t gapViolations = 0;//packetGapDeviation 达到或超过 1 ms 的次数
@@ -283,6 +289,7 @@ struct GapPacket {
     std::uint64_t dequeuedUs = 0; // 发送线程从邮箱取出帧的时刻，仅有 NDI 交接打点时填写。
     std::uint64_t callStartUs = 0; // 开始调用传输层的时刻，仅首发 DATA 有记录。
     std::uint64_t submitReturnUs = 0; // 传输层提交调用返回的时刻，仅首发 DATA 有记录。
+    std::uint64_t plannedSampleUs = 0, sampleUs = 0; // 数据帧的原计划和实际采样时刻。
 };
 
 // 记录同一统计口径内一对相邻报文的发包间隔及其偏差。
@@ -308,9 +315,20 @@ struct GapEpFrame {
 // 启用分片跟踪时，按出现顺序保留的全局发包间隔超限明细上限，达到上限后仍累计超限总数。
 inline constexpr std::size_t MaxGlobalGapViolationPairs = 64;
 
+// 两套独立的全局超限计数。迟采与超限相伴并不意味着它是这个间隔的唯一原因。
+struct GlobalGapBreakdown {
+    std::uint64_t stretched = 0, compressed = 0;
+    std::uint64_t withLateSample = 0, withoutLateSample = 0, otherPairs = 0;
+    // 以下五项互斥，合计为 otherPairs。任一端是状态或注入重复包时优先归入最后一项。
+    std::uint64_t retryToInitial = 0, initialToRetry = 0, retryToRetry = 0;
+    std::uint64_t fragmentedInitials = 0, statusOrDuplicate = 0;
+};
+
 // 发送引擎在取快照时的累计统计、当前状态和诊断明细，供状态展示与报告使用。
 struct EngineSnapshot {
+    runner_detail::WorkerTiming senderTiming;
     // 分片跟踪保留各口径内间隔偏差最大的报文对。下标 0 对应全局，下标 1、2 对应 NDI、EP 首发 DATA。
+    // 全局峰值始终保留。每路峰值和逐条分片跟踪仍由 fragmentTrace 控制。
     std::array<WorstGap, 3> worstPacketGaps{};
     std::vector<WorstGap> globalGapViolationPairs; // 分片跟踪按出现顺序保留的全局间隔超限明细。
     std::vector<GapEpFrame> gapPreviousEpFrames; // 超限明细中前一报文所属的 EP 首发帧记录，由 previousEpFrameIndex 引用。
@@ -325,6 +343,7 @@ struct EngineSnapshot {
     std::uint64_t invalidFeedback = 0; // 通过来源检查后，NACK 解码或报文校验失败的反馈数。
     std::uint64_t sourceRejected = 0; // 因来源 IP 或配置要求的端口不匹配而被拒绝的反馈数。
     std::uint64_t globalGapViolations = 0; // 全局发包间隔偏差达到 1 ms 的次数，包含超出明细上限的事件。
+    GlobalGapBreakdown gapBreakdown;
     std::uint64_t rateChanges = 0; // 运行中有效发送速率实际变更的次数。
     std::uint32_t nextStatusSequence = 1; // 下一条被引擎接纳的 STATUS 将使用的序号。
     unsigned effectiveMbps = 1000; // 当前发送调度使用的速率预算，单位 Mbps。
@@ -381,6 +400,7 @@ class Engine {
     void stop();
     // 汇总当前的计数、直方图和诊断记录，供调用方发布。
     EngineSnapshot snapshot() const;
+    void enableDispatchTiming() noexcept { senderTiming_.enable(); }
 
   private:
     // 每个缓存槽保存一帧的首发游标及待补发下标。即使帧退出缓存，在途发送也可继续持有该槽直到完成。
@@ -392,6 +412,7 @@ class Engine {
         std::uint16_t duplicateIndex = 0; // 待发重复包对应的分片下标。
         std::set<std::uint16_t> pendingRetries; // 本帧已排队或在途的补发下标，用于合并重复请求。
         bool finalized = false; // 整帧首发是否已结算，包括停止时中断首发的情况。
+        bool repeatedAfterInitial = false; // 首发尝试后又有反馈请求本帧已登记的补发片。
         bool yieldedToNdi = false; // 本 EP 帧在首发过程中是否已给单包 NDI 让行一次。
         std::uint64_t firstAttemptUs = 0; // 首片实际开始尝试发送的时刻。
         DispatchCounts countsAtSubmit; // 接纳本帧时的调度计数，用于计算首片尝试前穿插的调度次数。
@@ -469,13 +490,14 @@ class Engine {
     std::array<std::uint64_t, 2> lastStart_{}; // 各模块上一条纳入间隔统计的首发实际开始时刻。
     std::array<std::uint64_t, 2> lastPlan_{}; // 各模块上一条纳入间隔统计的首发原计划时刻。
     std::array<std::uint64_t, 2> nextSample_{}; // 各模块下次计划采样时刻，用于判断是否暂缓补发。
-    std::deque<Retry> retries_; // 两个模块共享的补发队列，按入队顺序取出。
+    // 两类补发共用容量上限。请求时尚未尝试首发的片可能只是尾部还未发完。
+    std::deque<Retry> retries_, earlyRetries_;
+    static constexpr unsigned MaxPriorityRun = 8;
+    unsigned retryPriorityRun_ = 0; // 两队均非空时，限制连续优先服务的次数。
     std::deque<QueuedStatus> statuses_; // 引擎接纳的 STATUS 队列，按入队顺序发送。
     // 两套节拍均采用微秒乘以有效速率的整数刻度，除以有效速率可换回微秒。
     std::uint64_t allowedTick_ = 0; // 实际限速门槛，由所有推进的报文调度更新。
     std::uint64_t originalTick_ = 0; // DATA 原计划的推进刻度，由首发和注入重复包更新。
-    std::uint64_t lastGlobalStart_ = 0; // 上一条纳入全局间隔统计的报文实际开始时刻。
-    std::uint64_t lastGlobalPlan_ = 0; // 上一条纳入全局间隔统计的报文原计划时刻。
     TimingHistogram globalGaps_; // 全局相邻报文的实际调度开始间隔。
     TimingHistogram globalDeviation_; // 全局实际与计划发包间隔的绝对偏差。
     std::uint64_t statusAccepted_ = 0; // 已接纳入队的 STATUS 数。
@@ -488,6 +510,11 @@ class Engine {
     std::uint64_t invalidFeedback_ = 0; // NACK 解码或报文校验失败的反馈数。
     std::uint64_t sourceRejected_ = 0; // 来源校验未通过的反馈数。
     std::uint64_t globalViolations_ = 0; // 全局发包间隔偏差达到或超过 1 ms 的次数。
+    GlobalGapBreakdown gapBreakdown_;
+    runner_detail::WorkerTiming senderTiming_;
+    enum class GapKind { Single, Fragment, Retry, Auxiliary };
+    GapKind lastGapKind_ = GapKind::Auxiliary;
+    bool lastSampleLate_ = false;
     std::uint64_t rateChanges_ = 0; // 运行中有效速率实际更新的次数。
     std::uint32_t nextStatus_; // 下一条接纳的 STATUS 使用的序号。
     std::uint64_t asyncToken_ = 0; // 每次向传输层提交时递增，用于核对异步完成结果。

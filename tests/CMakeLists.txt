@@ -1,5 +1,5 @@
 # 核心用例直接链接 V2 引擎，可在无 Qt 的环境运行。仅当相应后端启用时才登记套接字、桌面及模型测试。
-foreach(_v2test v2_protocol aurora v2_receiver v2_receive_loop v2_engine v2_runner)
+foreach(_v2test v2_protocol aurora v2_receiver v2_receive_loop v2_engine v2_runner v2_scheduling)
     add_executable(SimRt_${_v2test}_Tests test_${_v2test}.cpp)
     target_link_libraries(SimRt_${_v2test}_Tests PRIVATE sim_rt_v2)
     set_target_properties(SimRt_${_v2test}_Tests PROPERTIES AUTOMOC OFF AUTORCC OFF)

@@ -45,6 +45,53 @@ std::string distribution(const Distribution &d) {
     return o.str();
 }
 
+void writePlacement(std::ostream &o, const WorkerPlacement &worker, std::uint64_t tid) {
+    o << "{\"tid\":" << tid << ",\"status\":" << quote(worker.status)
+      << ",\"previous_mask\":\"" << worker.previousMask << "\",\"error\":" << worker.error
+      << ",\"switched_at_host_us\":" << worker.switchedAtUs
+      << ",\"switch_cost_us\":" << worker.switchCostUs << ",\"slack_us\":" << worker.slackUs << '}';
+}
+
+void writeWorkerTiming(std::ostream &o, const WorkerTiming &w) {
+    o << "{\"observations\":" << w.total << ",\"incidents\":" << w.incidents
+      << ",\"by_cpu\":{";
+    bool first = true;
+    for (unsigned i = 0; i < w.counts.size(); ++i) {
+        if (!w.counts[i])
+            continue;
+        if (!first)
+            o << ',';
+        first = false;
+        o << '"' << i / 64 << ':' << i % 64 << "\":" << w.counts[i];
+    }
+    o << "},\"recent\":[";
+    const auto start = w.incidents > w.recent.size() ? w.incidents - w.recent.size() : 0;
+    for (auto i = start; i < w.incidents; ++i) {
+        const auto &e = w.recent[i % w.recent.size()];
+        if (i != start)
+            o << ',';
+        o << "{\"slot_us\":\"" << e.slotUs << "\",\"late_us\":" << e.lateUs
+          << ",\"cpu\":\"" << e.cpu / 64 << ':' << e.cpu % 64 << '"';
+        if (e.returnedUs)
+            o << ",\"entry_cpu\":\"" << e.entryCpu / 64 << ':' << e.entryCpu % 64
+              << "\",\"returned_us\":\"" << e.returnedUs << "\",\"used_lead_us\":" << e.leadUs;
+        o << '}';
+    }
+    o << "]}";
+}
+
+void writeSamplingDelays(std::ostream &o, const SampleDelayStats &d) {
+    o << "{\"late_on_entry\":" << d.onEntry << ",\"late_at_final_wait_start\":" << d.onWake
+      << ",\"late_after_final_wait_start\":" << d.afterWake << ",\"worst\":";
+    if (d.worstSampleUs) {
+        o << "{\"slot_us\":\"" << d.worstSlotUs << "\",\"wait_entry_us\":\"" << d.worstEntryUs
+          << "\",\"final_wait_start_us\":\"" << d.worstFinalWaitUs << "\",\"sample_us\":\""
+          << d.worstSampleUs << "\"}";
+    } else
+        o << "null";
+    o << '}';
+}
+
 void writeProducerWait(std::ostream &o, const ProducerWaitStats &w) {
     o << "{\"backend\":" << quote(w.backend) << ",\"timed_wait_slots\":" << w.timedWaitSlots
       << ",\"spin_only_slots\":" << w.spinOnly << ",\"due_on_entry\":" << w.alreadyDue
@@ -52,12 +99,25 @@ void writeProducerWait(std::ostream &o, const ProducerWaitStats &w) {
       << ",\"early_returns\":" << w.earlyReturns << ",\"returns_past_slot\":" << w.returnsPastSlot
       << ",\"lead_us\":" << w.leadUs << ",\"lead_floor_us\":" << w.leadFloorUs
       << ",\"lead_cap_us\":" << w.leadCapUs
+      << ",\"lead_initial_us\":" << w.leadInitialUs << ",\"lead_peak_us\":" << w.leadPeakUs
+      << ",\"lead_increases\":" << w.leadIncreases << ",\"lead_decreases\":" << w.leadDecreases
+      << ",\"lead_pressure_returns\":" << w.leadPressure
+      << ",\"lead_mode\":" << quote(w.leadMode)
+      << ",\"requested_fixed_us\":" << w.requestedFixedUs
       << ",\"priority_raised\":" << (w.priorityRaised ? "true" : "false")
       << ",\"priority_error\":" << w.priorityError << ",\"spin_wall_us\":" << w.spinWallUs
       << ",\"max_wake_overshoot_us\":" << w.overshootMaxUs
       << ",\"wake_overshoot_ge_1000_us\":" << w.overshootGe1ms << ",\"worst_slot_us\":\""
       << w.worstSlotUs << '"' << ",\"worst_wake_target_us\":\"" << w.worstTargetUs
-      << "\",\"worst_wake_return_us\":\"" << w.worstReturnUs << "\"}";
+      << "\",\"worst_wake_return_us\":\"" << w.worstReturnUs << "\""
+      << ",\"wake_overshoot_bin_us\":" << ProducerWaitStats::WakeBinUs
+      << ",\"wake_overshoot_bins\":[";
+    for (std::size_t i = 0; i < w.wakeOvershootBins.size(); ++i) {
+        if (i)
+            o << ',';
+        o << w.wakeOvershootBins[i];
+    }
+    o << "]}";
 }
 
 std::string ledgerJson(const Ledger &l) {
@@ -236,6 +296,8 @@ void writeGapPacket(std::ostream &o, const GapPacket &p) {
         o << p.index;
     o << ",\"original_due_us\":\"" << p.planUs << "\",\"start_us\":\"" << p.startUs
       << "\",\"end_us\":\"" << p.endUs << "\",\"success\":" << (p.success ? "true" : "false")
+      << ",\"planned_sample_us\":" << nullableTime(p.plannedSampleUs)
+      << ",\"actual_sample_us\":" << nullableTime(p.sampleUs)
       << ",\"ready_us\":" << nullableTime(p.readyUs)
       << ",\"enqueue_us\":" << nullableTime(p.enqueuedUs)
       << ",\"dequeue_us\":" << nullableTime(p.dequeuedUs)
@@ -341,6 +403,8 @@ void writeFragmentTrace(std::ostream &o, const State &s) {
 // 将容量预检、采样源、传输后端和引擎统计汇总为会话报告。报告字段名也被验收脚本读取。
 std::string report(const State &s) {
     std::ostringstream o;
+    const PlacementReport inactive{};
+    const auto &cpu = s.placementReport ? *s.placementReport : inactive;
     o << std::setprecision(12);
     o << "{\"kind\":\"v2_sender\",\"protocol_version\":2,\"report_schema_version\":2,"
          "\"architecture\":\"B: independent preparation workers and one UDP sender\",\"run_id\":"
@@ -361,6 +425,48 @@ std::string report(const State &s) {
       << quote(s.asynchronous ? "completion_handler_observed" : "local_synchronous_return")
       << ",\"sender_priority_raised\":" << (s.senderPriorityRaised ? "true" : "false")
       << ",\"sender_priority_error\":" << s.senderPriorityError
+      << ",\"worker_placement\":{\"requested_mask\":\"" << s.workerCpuRequest.mask
+      << "\",\"invalid_request\":" << (s.workerCpuRequest.invalid ? "true" : "false")
+      << ",\"mode\":" << quote(cpu.mode) << ",\"reason\":" << quote(cpu.reason)
+      << ",\"profile\":" << quote(cpu.profile) << ",\"available\":" << cpu.available
+      << ",\"observed_seconds\":" << cpu.observedSeconds << ",\"windows\":" << cpu.windows
+      << ",\"previous_windows\":" << cpu.previousWindows
+      << ",\"reused\":" << (cpu.reused ? "true" : "false")
+      << ",\"switches\":" << cpu.switches << ",\"validation_windows\":" << cpu.validationWindows
+      << ",\"pending_excluded\":" << quote(cpu.pendingExcluded)
+      << ",\"target_worker\":" << quote(cpu.targetWorker)
+      << ",\"candidate_cpu\":" << quote(cpu.candidateCpu)
+      << ",\"candidate_observations\":" << cpu.candidateCount
+      << ",\"candidate_independent_incidents\":" << cpu.candidateBad
+      << ",\"dispatch_timing\":";
+    writeWorkerTiming(o, s.engine.senderTiming);
+    o << ",\"last_rollback\":" << quote(cpu.lastRollback)
+      << ",\"requested_elapsed_us\":" << cpu.requestedUs
+      << ",\"confirmed_elapsed_us\":" << cpu.confirmedUs
+      << ",\"transition\":{\"sampling_intervals\":" << cpu.switchSamples
+      << ",\"sampling_violations\":" << cpu.switchSampleBad
+      << ",\"global_intervals\":" << cpu.switchGaps
+      << ",\"global_violations\":" << cpu.switchGapBad << '}'
+      << ",\"trial\":{\"sampling_intervals\":" << cpu.trialSamples
+      << ",\"sampling_violations\":" << cpu.trialSampleBad
+      << ",\"global_intervals\":" << cpu.trialGaps
+      << ",\"global_violations\":" << cpu.trialGapBad << '}'
+      << ",\"baseline\":{\"sampling_intervals\":" << cpu.baselineSamples
+      << ",\"sampling_violations\":" << cpu.baselineSampleBad
+      << ",\"global_intervals\":" << cpu.baselineGaps
+      << ",\"global_violations\":" << cpu.baselineGapBad << '}'
+      << ",\"cpu_load_available\":" << (cpu.cpuLoadAvailable ? "true" : "false")
+      << ",\"rollback\":" << (cpu.rollback ? "true" : "false")
+      << ",\"excluded\":" << quote(cpu.excluded) << ",\"next_excluded\":" << quote(cpu.nextExcluded)
+      << ",\"sender\":";
+    writePlacement(o, s.senderPlacement, s.traceClock.senderTid);
+    o << ",\"ndi\":";
+    writePlacement(o, s.sources[0].placement, s.sources[0].producerTid);
+    o << ",\"ep\":";
+    writePlacement(o, s.sources[1].placement, s.sources[1].producerTid);
+    o << "},\"timed_ep_admission\":{\"checks\":" << s.epAdmissionChecks
+      << ",\"blocked_checks\":" << s.epAdmissionBlocked
+      << ",\"full_mailbox_deferrals\":" << s.sources[1].mailboxDeferrals << '}'
       << ",\"operation_storage\":{\"enabled\":" << (s.operationStorage.enabled ? "true" : "false")
       << ",\"hits\":" << s.operationStorage.hits << ",\"fallbacks\":" << s.operationStorage.fallbacks
       << '}'
@@ -369,6 +475,7 @@ std::string report(const State &s) {
       << ",\"brief_wait_wall_us\":" << s.ndiGuardWaitWallUs
       << ",\"max_ready_to_dequeue_us\":" << s.ndiReadyToDequeueMaxUs << '}'
       << ",\"config\":{\"mailbox_fast_path\":" << (s.config.mailboxFastPath ? "true" : "false")
+      << ",\"prioritize_retries\":" << (s.config.prioritizeRetries ? "true" : "false")
       << ",\"ndi_handoff_guard_us\":" << s.config.ndiHandoffGuardUs
       << ",\"asio_pooled_handler\":" << (s.config.asioPooledHandler ? "true" : "false")
       << ",\"network_profile\":" << quote(networkProfileName(s.config.linkMbps))
@@ -422,6 +529,7 @@ std::string report(const State &s) {
           << ",\"next_frame_id\":" << a.nextId
           << ",\"duplicate_source_frames\":" << a.duplicateSource
           << ",\"prepare_max_us\":" << a.prepareMaxUs
+          << ",\"capacity_checks\":" << a.capacityChecks
           << ",\"new_source_frames\":" << a.newSourceFrames
           << ",\"source_counter_gaps\":" << a.sourceCounterGaps
           << ",\"source_counter_resets\":" << a.sourceCounterResets
@@ -440,6 +548,10 @@ std::string report(const State &s) {
           << ",\"sampling_deviation\":" << distribution(a.deviation)
           << ",\"sampling_lateness\":" << distribution(a.lateness) << ",\"producer_wait\":";
         writeProducerWait(o, a.wait);
+        o << ",\"sampling_delay_stages\":";
+        writeSamplingDelays(o, a.delays);
+        o << ",\"execution_timing\":";
+        writeWorkerTiming(o, a.timing);
         o << ",\"accepted\":" << m.accepted
           << ",\"ingress_rejected_frames\":" << m.ingressRejectedFrames
           << ",\"ingress_rejected_fragments\":" << m.ingressRejectedFragments
@@ -453,6 +565,11 @@ std::string report(const State &s) {
           << ",\"invalid_nacks\":" << m.invalidNacks << ",\"cache_misses\":" << m.cacheMisses
           << ",\"requested_fragments\":" << m.requestedFragments
           << ",\"duplicate_pending\":" << m.duplicatePending
+          << ",\"retry_queued_before_initial\":" << m.retryQueuedBeforeInitial
+          << ",\"retry_promoted\":" << m.retryPromoted
+          << ",\"retry_priority_passes\":" << m.retryPriorityPasses
+          << ",\"retry_early_served\":" << m.retryEarlyServed
+          << ",\"retry_older_frame_served\":" << m.retryOlderFrameServed
           << ",\"retry_queue_drops\":" << m.retryQueueDrops
           << ",\"cache_high_water\":" << m.cacheHighWater
           << ",\"retry_high_water\":" << m.retryHighWater
@@ -483,6 +600,18 @@ std::string report(const State &s) {
       << ",\"rate_changes\":" << s.engine.rateChanges
       << ",\"global_packet_gaps\":" << distribution(s.engine.globalPacketGaps)
       << ",\"global_packet_gap_deviation\":" << distribution(s.engine.globalPacketGapDeviation)
+      << ",\"global_packet_gap_worst\":";
+    writeWorstGap(o, s.engine.worstPacketGaps[0], s.engine.globalPacketGapDeviation);
+    o << ",\"global_packet_gap_breakdown\":{\"stretched\":" << s.engine.gapBreakdown.stretched
+      << ",\"compressed\":" << s.engine.gapBreakdown.compressed
+      << ",\"single_data_with_late_sample\":" << s.engine.gapBreakdown.withLateSample
+      << ",\"single_data_without_late_sample\":" << s.engine.gapBreakdown.withoutLateSample
+      << ",\"other_pairs\":" << s.engine.gapBreakdown.otherPairs
+      << ",\"retry_to_initial\":" << s.engine.gapBreakdown.retryToInitial
+      << ",\"initial_to_retry\":" << s.engine.gapBreakdown.initialToRetry
+      << ",\"retry_to_retry\":" << s.engine.gapBreakdown.retryToRetry
+      << ",\"fragmented_initials\":" << s.engine.gapBreakdown.fragmentedInitials
+      << ",\"status_or_duplicate\":" << s.engine.gapBreakdown.statusOrDuplicate << '}'
       << ",\"feedback_poll_calls\":" << s.feedbackPollCalls
       << ",\"feedback_empty_polls\":" << s.feedbackEmptyPolls
       << ",\"feedback_read_errors\":" << s.feedbackReadErrors

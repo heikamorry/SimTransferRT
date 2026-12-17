@@ -108,6 +108,7 @@ void testDelayedCompletion() {
     struct Delayed : rt::IUdpTransport {
         std::uint64_t token = 0;
         bool ready = false;
+        bool defer = false;
         std::uint64_t observed = 20300;
         rt::SendDisposition outcome = rt::SendDisposition::Complete;
 
@@ -119,6 +120,8 @@ void testDelayedCompletion() {
 
         rt::SendDisposition submitDatagram(const std::uint8_t *, std::size_t,
                                            std::uint64_t id) override {
+            if (defer)
+                return rt::SendDisposition::Backpressure;
             token = id;
             return rt::SendDisposition::Pending;
         }
@@ -151,6 +154,39 @@ void testDelayedCompletion() {
             return {};
         }
     } transport;
+
+    {
+        Config config;
+        config.prioritizeRetries = true;
+        Engine trial(config);
+        trial.submit(make(EpModule, 90));
+        std::uint64_t now = 1000;
+        auto time = [&] { return now; };
+        require(trial.stepTransport(now, transport, time), "original in flight");
+        const auto packet = encodeNack({EpModule, 90, {1, 0}});
+        trial.feedback(packet.bytes.data(), packet.size, now);
+        require(trial.snapshot().modules[1].retryQueuedBeforeInitial == 1,
+                "an accepted in-flight original is already attempted");
+        now = transport.observed = 2000;
+        transport.ready = true;
+        require(trial.stepTransport(now, transport, time), "finish originals before both repairs");
+        transport.defer = true;
+        now = 3000;
+        require(!trial.stepTransport(now, transport, time) &&
+                    !trial.snapshot().modules[1].retryPriorityPasses,
+                "backend backpressure must not remove or charge a repair");
+        transport.defer = false;
+        transport.ready = false;
+        require(trial.stepTransport(now, transport, time), "issue first urgent repair");
+        const auto repeat = encodeNack({EpModule, 90, {0}});
+        trial.feedback(repeat.bytes.data(), repeat.size, now + 1);
+        trial.stop();
+        const auto stats = trial.snapshot().modules[1];
+        require(stats.duplicatePending == 1 && stats.retryPriorityPasses == 1 &&
+                    stats.retryCancelled == 2 && !stats.retransmissions,
+                "stopping accounts for one pending and one queued repair exactly once");
+        transport = Delayed{};
+    }
 
     Engine engine(Config{});
     engine.submit(make(EpModule, 1, 1, 1000));
@@ -1017,6 +1053,225 @@ void testFragmentSpanDistribution() {
             "include exact 18 ms in EP threshold, excluding the partially attempted frame");
 }
 
+void testRepairScheduling() {
+    // 首发剩两片时先收到尾部请求。随后又有九片已尝试的首发需要补发。
+    for (bool reverse : {false, true}) {
+        Config c;
+        c.prioritizeRetries = true;
+        c.faultModule = EpModule;
+        c.faults.reverseInitial = reverse;
+        Engine engine(c);
+        require(engine.submit(make(EpModule, 17, 11 * rt::PayloadStep)), "eleven originals");
+        std::uint64_t now = 1000;
+        auto index = [&](unsigned i) { return static_cast<std::uint16_t>(reverse ? 10 - i : i); };
+        auto send = [&](unsigned i, bool retry) {
+            require(engine.step(now, [&](const auto *p, std::size_t n) {
+                        auto d = decodeData(p, n);
+                        require(d.fragmentIndex == index(i) && d.retransmission == retry,
+                                "repair class, order or fairness");
+                        return true;
+                    }, [&] { return now; }), "packet available");
+            now += 100;
+        };
+        for (unsigned i = 0; i < 9; ++i)
+            send(i, false);
+        auto request = encodeNack({EpModule, 17, {index(9), index(10)}});
+        engine.feedback(request.bytes.data(), request.size, now);
+        send(9, false);
+        send(10, false);
+        request = encodeNack({EpModule, 17,
+                              {index(0), index(1), index(2), index(3), index(4), index(5),
+                               index(6), index(7), index(8)}});
+        engine.feedback(request.bytes.data(), request.size, now);
+        for (unsigned i : {0, 1, 2, 3, 4, 5, 6, 7, 9, 8, 10})
+            send(i, true);
+        const auto m = engine.snapshot().modules[1];
+        require(m.retryQueuedBeforeInitial == 2 && m.retryEarlyServed == 2 &&
+                    m.retryPriorityPasses == 9 && m.retryHighWater == 11 &&
+                    m.retransmissions == 11 && !m.retryCancelled && engine.nextDueUs() == UINT64_MAX,
+                "both repair classes drain and count once");
+    }
+    Config config;
+    config.prioritizeRetries = true;
+    Engine engine(config);
+    engine.submit(make(EpModule, 4, 3 * rt::PayloadStep));
+    unsigned lastIndex = 0;
+    auto send = [&](std::uint64_t t) {
+        require(engine.step(t, [&](const auto *p, std::size_t n) {
+                    lastIndex = decodeData(p, n).fragmentIndex;
+                    return true;
+                }, [&] { return t; }), "dispatch calibration packet");
+    };
+    send(1000);
+    auto request = encodeNack({EpModule, 4, {1, 2}});
+    engine.feedback(request.bytes.data(), request.size, 1100);
+    send(3000);
+    send(3100);
+    request = encodeNack({EpModule, 4, {2, 2}});
+    engine.feedback(request.bytes.data(), request.size, 4000);
+    send(5000);
+    auto m = engine.snapshot().modules[1];
+    require(lastIndex == 2 && m.retryPromoted == 1 && m.duplicatePending == 2 &&
+                m.retryWait.maxUs == 3900 && m.retransmissions == 1,
+            "repeated request promotes once without rewriting the original request time");
+    send(8000);
+    require(lastIndex == 1 && engine.nextDueUs() == UINT64_MAX, "remaining early request");
+    engine.submit(make(NdiModule, 1, 1, 12000));
+    send(12000);
+    const auto snap = engine.snapshot();
+    const auto &g = snap.gapBreakdown;
+    require(g.fragmentedInitials == 1 && g.initialToRetry == 1 && g.retryToRetry == 1 &&
+                g.retryToInitial == 1 && !g.statusOrDuplicate && g.otherPairs == 4 &&
+                snap.globalGapViolations == 4,
+            "every mixed interval belongs to one class even without tracing");
+    const auto &peak = snap.worstPacketGaps[0];
+    require(peak.previous.kind && std::string(peak.previous.kind) == "retry" &&
+                peak.previous.id == 4 && peak.previous.index == 1 &&
+                peak.previous.sampleUs == 1000 && peak.previous.planUs == 1100 &&
+                peak.previous.startUs == 8000 && peak.current.id == 1 &&
+                peak.current.moduleId == NdiModule && peak.current.startUs == 12000 &&
+                peak.actualUs == 4000 && peak.expectedUs == 10900 && peak.deviationUs == 6900,
+            "a compressed retry-to-initial interval preserves both original anchors");
+}
+
+void testOlderFrameRepair() {
+    // 老帧跨 32 位回绕，同一个 NACK 的重复片号不能冒充后续反馈。
+    for (bool enable : {false, true})
+        for (bool renewed : {false, true})
+            for (bool sameModule : {false, true}) {
+                Config config;
+                config.prioritizeRetries = enable;
+                Engine engine(config);
+                constexpr std::uint32_t old = UINT32_MAX;
+                const auto next = sameModule ? EpModule : NdiModule;
+                std::uint64_t now = 1000;
+                auto send = [&](unsigned stream, unsigned id, unsigned index, bool retry) {
+                    require(engine.step(now, [&](const auto *bytes, std::size_t size) {
+                                const auto packet = decodeData(bytes, size);
+                                require(packet.moduleId == stream && packet.frameId == id &&
+                                            packet.fragmentIndex == index &&
+                                            packet.retransmission == retry,
+                                        "older frame or default FIFO order");
+                                return true;
+                            }, [&] { return now; }), "expected repair or original");
+                    now += 100;
+                };
+                auto request = [&](const Nack &nack) {
+                    const auto packet = encodeNack(nack);
+                    engine.feedback(packet.bytes.data(), packet.size, now);
+                };
+                require(engine.submit(make(EpModule, old)), "old two-fragment frame");
+                send(EpModule, old, 0, false);
+                request({EpModule, old, {0, 0, 1}});
+                send(EpModule, old, 1, false);
+                if (renewed)
+                    request({EpModule, old, {0}});
+                require(engine.submit(make(next, 0, 1)), "following frame");
+                send(next, 0, 0, false);
+                request({next, 0, {0}});
+                send(EpModule, old, 0, true);
+                const bool pass = enable && (renewed || !sameModule);
+                if (pass)
+                    send(next, 0, 0, true);
+                send(EpModule, old, 1, true);
+                if (!pass)
+                    send(next, 0, 0, true);
+                const auto s = engine.snapshot();
+                const auto &ep = s.modules[EpModule - 1];
+                require(ep.retryQueuedBeforeInitial == 1 && ep.duplicatePending == 1u + renewed &&
+                            ep.retryEarlyServed == enable &&
+                            ep.retryOlderFrameServed == (enable && sameModule && !renewed) &&
+                            s.modules[0].retransmissions + ep.retransmissions == 3 &&
+                            engine.nextDueUs() == UINT64_MAX,
+                        "preserve the older frame only without renewed evidence on that stream");
+            }
+}
+
+void testRepairCapacityAndRetirement() {
+    Config config;
+    config.prioritizeRetries = true;
+    {
+        Engine bounded(config);
+        constexpr unsigned fragments = 1100;
+        for (unsigned id = 1; id <= 4; ++id) {
+            bounded.submit(make(EpModule, id, fragments * rt::PayloadStep));
+            if (id == 1)
+                require(bounded.step(1000, [](auto *, auto) { return true; }, [] { return 1000; }),
+                        "one attempted original");
+            for (unsigned start = 0; start < fragments; start += 550) {
+                Nack n{EpModule, id, {}};
+                for (unsigned i = start; i < start + 550; ++i)
+                    n.indices.push_back(static_cast<std::uint16_t>(i));
+                const auto req = encodeNack(n);
+                bounded.feedback(req.bytes.data(), req.size, 2000);
+            }
+        }
+        bounded.stop();
+        const auto m = bounded.snapshot().modules[1];
+        require(m.requestedFragments == 4400 && m.retryQueueDrops == 304 &&
+                    m.retryHighWater == 4096 && m.retryQueuedBeforeInitial == 4095 &&
+                    m.retryCancelled == 4096 && bounded.nextDueUs() == UINT64_MAX,
+                "the two repair classes share a single 4096-entry limit");
+    }
+    Engine e(config);
+    e.submit(make(EpModule, 1));
+    auto step = [&](std::uint64_t t) {
+        require(e.step(t, [](auto *, auto) { return true; }, [=] { return t; }), "original");
+    };
+    step(1000);
+    const auto req = encodeNack({EpModule, 1, {0, 1}});
+    e.feedback(req.bytes.data(), req.size, 1100);
+    step(1200);
+    for (unsigned id = 2; id <= 5; ++id)
+        require(e.submit(make(EpModule, id, 1)), "retire completed frame");
+    for (unsigned id = 2; id <= 5; ++id)
+        step(2000 + id * 100);
+    require(e.snapshot().modules[1].retryCancelled == 2 && e.nextDueUs() == UINT64_MAX,
+            "retiring one frame removes both repair classes");
+}
+
+void testGlobalGapBreakdown() {
+    for (bool trace : {false, true}) {
+        Config config;
+        config.fragmentTrace = trace;
+        Engine engine(config);
+        auto issue = [&](unsigned id, std::uint64_t planned, std::uint64_t sampled,
+                         std::uint64_t sent) {
+            Frame f;
+            f.moduleId = id % 2 ? EpModule : NdiModule;
+            f.frameId = id;
+            f.timestampUs = sampled;
+            f.bytes.resize(20);
+            require(engine.submit(prepareFrame(std::move(f), planned, sampled, sampled)),
+                    "accept timing test frame");
+            require(engine.step(sent, [](auto *, auto) { return true; }, [sent] { return sent; }),
+                    "send timing test frame");
+        };
+        issue(1, 1000, 1000, 1000);
+        issue(2, 11000, 12000, 12000); // 迟采 1 ms，前一个间隔拉长。
+        issue(3, 21000, 21000, 21000); // 恢复计划后，下一个间隔缩短。
+        issue(4, 31000, 31000, 32000); // 按时采样，迟发 1 ms。
+        issue(5, 41000, 41999, 41999); // 与上一包的偏差只差 1 us。
+        const auto snapshot = engine.snapshot();
+        const auto &g = snapshot.gapBreakdown;
+        require(snapshot.globalPacketGapDeviation.count == 4 &&
+                    snapshot.globalPacketGapDeviation.overLimit == 3 &&
+                    snapshot.globalGapViolations == 3 && g.stretched == 2 && g.compressed == 1 &&
+                    g.withLateSample == 2 && g.withoutLateSample == 1 && !g.otherPairs,
+                "single-frame data pairs must preserve actual frame timing across streams");
+        const auto &p = snapshot.worstPacketGaps[0];
+        require(p.previous.id == 1 && p.current.id == 2 &&
+                    p.previous.moduleId == EpModule && p.current.moduleId == NdiModule &&
+                    p.current.plannedSampleUs == 11000 && p.current.sampleUs == 12000 &&
+                    p.actualUs == 11000 && p.expectedUs == 10000 &&
+                    p.deviationUs == snapshot.globalPacketGapDeviation.maxUs &&
+                    (trace || (snapshot.globalGapViolationPairs.empty() &&
+                               !snapshot.worstPacketGaps[EpModule].current.kind &&
+                               !p.current.callStartUs && !p.current.submitReturnUs)),
+                "retain the first worst pair without enabling full fragment tracing");
+    }
+}
+
 void testWorstGapPairs() {
     Config c;
     c.fragmentTrace = true;
@@ -1066,6 +1321,10 @@ void testWorstGapPairs() {
     const auto mixed = engine.snapshot();
     const auto &global = mixed.worstPacketGaps[0];
     const auto &pairs = mixed.globalGapViolationPairs;
+    require(mixed.gapBreakdown.otherPairs == 2 && mixed.gapBreakdown.initialToRetry == 1 &&
+                mixed.gapBreakdown.statusOrDuplicate == 1 &&
+                mixed.gapBreakdown.stretched + mixed.gapBreakdown.compressed == 2,
+            "fragment, duplicate, retry and status pairs must not be attributed to sampling");
     require(pairs.size() == 2 && mixed.globalGapViolations == 2 &&
                 pairs[0].previous.moduleId == EpModule && pairs[0].previous.id == 7 &&
                 pairs[0].previous.index == 2 && !pairs[0].previous.success &&
@@ -1134,6 +1393,13 @@ void testGlobalGapViolationRetention() {
                 pairs.back().deviationUs == 1000 + MaxGlobalGapViolationPairs - 1 &&
                 traced.worstPacketGaps[0].deviationUs == 1000 + MaxGlobalGapViolationPairs + 4,
             "retain first threshold-inclusive violations; worst pair includes overflow");
+    const auto &peak = untraced.worstPacketGaps[0];
+    require(peak.current.kind && peak.previous.kind &&
+                peak.current.moduleId == StatusModule && peak.previous.moduleId == StatusModule &&
+                !peak.current.sampleUs && !peak.previous.plannedSampleUs &&
+                peak.deviationUs == traced.worstPacketGaps[0].deviationUs &&
+                peak.current.id == traced.worstPacketGaps[0].current.id,
+            "single peak survives trace overflow with no status sample");
     require(untraced.globalGapViolationPairs.empty() &&
                 untraced.globalGapViolations == traced.globalGapViolations &&
                 untraced.globalPacketGapDeviation.count == traced.globalPacketGapDeviation.count &&
@@ -1289,6 +1555,10 @@ int main() {
         testFragmentSpanPartition();
         testFragmentTraceLimits();
         testFragmentSpanDistribution();
+        testRepairScheduling();
+        testOlderFrameRepair();
+        testRepairCapacityAndRetirement();
+        testGlobalGapBreakdown();
         testWorstGapPairs();
         testGlobalGapViolationRetention();
         testNdiHandoffInViolationPairs();

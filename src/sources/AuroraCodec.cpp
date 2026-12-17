@@ -5,13 +5,26 @@
 #include <cstring>
 #include <iomanip>
 #include <limits>
-#include <set>
 #include <sstream>
 
 namespace rt::aurora {
 namespace {
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
               "Aurora requires IEEE binary32");
+
+// BX 和 ASCII 共用初值为零的 CRC16。将低字节的八次移位预先算好。
+constexpr auto makeCrc16Table() {
+    std::array<std::uint16_t, 256> table{};
+    for (unsigned i = 0; i < table.size(); ++i) {
+        auto c = i;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            c = (c >> 1) ^ ((c & 1u) ? 0xa001u : 0u);
+        table[i] = std::uint16_t(c);
+    }
+    return table;
+}
+
+constexpr auto crc16Table = makeCrc16Table();
 
 float getFloat(const std::uint8_t *p) {
     auto bits = readLe32(p);
@@ -75,11 +88,8 @@ bool Tool::transformUsable() const noexcept {
 
 std::uint16_t crc16(const std::uint8_t *p, std::size_t n) noexcept {
     std::uint16_t c = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        c ^= p[i];
-        for (unsigned b = 0; b < 8; ++b)
-            c = std::uint16_t((c >> 1) ^ ((c & 1) ? 0xa001 : 0));
-    }
+    for (std::size_t i = 0; i < n; ++i)
+        c = std::uint16_t((c >> 8) ^ crc16Table[(c ^ p[i]) & 0xffu]);
     return c;
 }
 
@@ -97,7 +107,7 @@ Reply decodeBx(const std::uint8_t *p, std::size_t n) {
     auto count = p[6];
     r.tools.reserve(count);
     std::size_t off = 7;
-    std::set<std::uint8_t> handles;
+    std::array<bool, 256> handles{};
     for (unsigned i = 0; i < count; ++i) {
         if (off + 2 > n - 4)
             throw ProtocolError("Aurora truncated tool record");
@@ -107,8 +117,9 @@ Reply decodeBx(const std::uint8_t *p, std::size_t n) {
         auto size = recordSize(t.status);
         if (off + size > n - 4)
             throw ProtocolError("Aurora truncated tool body");
-        if (!handles.insert(t.handle).second)
+        if (handles[t.handle])
             throw ProtocolError("Aurora duplicate handle");
+        handles[t.handle] = true;
         if (t.status == HandleStatus::Valid) {
             for (unsigned k = 0; k < 4; ++k)
                 t.quaternion[k] = getFloat(p + off + 2 + 4 * k);
@@ -252,11 +263,12 @@ Bytes encodeBx(const Reply &r) {
     if (r.tools.size() > 255)
         throw ProtocolError("Aurora handle count exceeds one byte");
     std::size_t n = 11;
-    std::set<std::uint8_t> handles;
+    std::array<bool, 256> handles{};
     for (const auto &t : r.tools) {
         n += recordSize(t.status);
-        if (!handles.insert(t.handle).second)
+        if (handles[t.handle])
             throw ProtocolError("Aurora duplicate handle");
+        handles[t.handle] = true;
         if (t.status == HandleStatus::Valid)
             validNumbers(t);
     }
@@ -314,29 +326,33 @@ quaternionFromPosition(const std::array<float, 3> &positionMm) noexcept {
     return std::array<double, 4>{w / norm, -y / norm, x / norm, 0};
 }
 
-Bytes generateSample(std::size_t count, std::uint32_t sourceFrame) {
+Reply generateSimulatedReply(std::size_t count, std::uint32_t sourceFrame) {
     if (count > 255)
         throw ProtocolError("Aurora simulated handle count exceeds 255");
     Reply r;
     r.tools.reserve(count);
     const float y = float(std::sin(double(sourceFrame % 3200) * 0.01));
     for (std::size_t i = 0; i < count; ++i) {
-        Tool t;
+        auto &t = r.tools.emplace_back();
         t.handle = std::uint8_t(i + 1);
         t.positionMm = {float(i), y, 100.0f};
         if (const auto q = quaternionFromPosition(t.positionMm)) {
             t.status = HandleStatus::Valid;
+            t.quality = 0.1f;
             for (std::size_t k = 0; k < q->size(); ++k)
                 t.quaternion[k] = static_cast<float>((*q)[k]);
         } else {
             t.status = HandleStatus::Missing; // BX 仅发送端口状态和设备帧号，不发布无效变换。
+            t.positionMm = {};
         }
-        t.quality = 0.1f;
         t.portStatus = 0x31;
         t.frameNumber = sourceFrame;
-        r.tools.push_back(t);
     }
-    return encodeBx(r);
+    return r;
+}
+
+Bytes generateSample(std::size_t count, std::uint32_t sourceFrame) {
+    return encodeBx(generateSimulatedReply(count, sourceFrame));
 }
 
 // 为设备文本命令拼接参数、十六进制 CRC16 和回车，以便与接收端的 ASCII 回复校验互相对应。

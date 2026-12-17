@@ -1,11 +1,13 @@
 #include "v2/Runner.h"
 #include "v2/RunnerReport.h"
 #include "v2/ProducerWait.h"
+#include "v2/WorkerPlacement.h"
 #include "core/SamplingClock.h"
 #include "protocol/V2PacketCodec.h"
 #include "sources/AuroraCodec.h"
 #include "sources/EpReplayChunk.h"
 #include "sources/EpWaveformData.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -23,6 +25,83 @@ namespace {
 void require(bool x, const char *text) {
     if (!x)
         throw std::runtime_error(text);
+}
+
+void fixedSampleLeadProfile() {
+    using namespace rt::v2;
+    const auto unset = parseFixedSampleLead("");
+    require(!unset.invalid && !unset.ndiUs && !unset.epUs, "no override by default");
+    const auto pair = parseFixedSampleLead("1750,2000");
+    const auto limits = parseFixedSampleLead("80,4000");
+    require(pair.ndiUs == 1750 && pair.epUs == 2000 && !pair.invalid &&
+                limits.ndiUs == 80 && limits.epUs == 4000,
+            "fixed leads preserve stream order and include both limits");
+    for (const char *s : {",", "1700", "2000,", ",2000", "1700,0", "79,1250", "2000,4001",
+                          "-1,2000", " 1750,2000", "1750,+2000", "1750,2000,80",
+                          "1750,2000x", "18446744073709551616,1900"}) {
+        const auto bad = parseFixedSampleLead(s);
+        require(bad.invalid && !bad.ndiUs && !bad.epUs, "invalid pair rejected atomically");
+    }
+    ProducerStop stop;
+    auto verify = [&](unsigned hz, unsigned fixed, unsigned effective, const char *mode) {
+        ProducerWaitStats w;
+        ProducerWait wait(stop, w, hz, ProducerWait::Timer::ConditionVariable, 2000, fixed);
+        const auto slot = rt::monotonicUs() + 8000;
+        std::uint64_t sampled = 0;
+        require(wait.until(slot, sampled) && sampled >= slot, "fixed lead keeps original slot");
+        require(std::string(w.leadMode) == mode && w.requestedFixedUs == fixed &&
+                    w.leadCapUs == effective && w.leadFloorUs == effective && w.leadUs == effective,
+                "fixed lead stays fixed, bounded by one eighth of the period");
+        std::uint64_t n = 0;
+        for (const auto value : w.wakeOvershootBins)
+            n += value;
+        const auto worstBin = std::min<std::uint64_t>(w.overshootMaxUs / w.WakeBinUs,
+                                                     w.wakeOvershootBins.size() - 1);
+        require(n == w.timedWaitSlots && (!n || w.wakeOvershootBins[worstBin] == 1),
+                "one overshoot observation per completed timed wait");
+    };
+    verify(60, 1750, 1750, "fixed");
+    verify(50, 2250, 2250, "fixed");
+    verify(60, 2500, 2083, "period_limited");
+    verify(50, 4000, 2500, "period_limited");
+    verify(1000, 4000, 125, "period_limited");
+    verify(50, 0, 2000, "bounded");
+}
+
+void workerPlacementAndSamplingDelays() {
+    using namespace rt::v2::runner_detail;
+    const auto normal = parseWorkerCpuRequest("");
+    require(!normal.mask && !normal.invalid &&
+                std::string(placeCurrentWorker(normal).status) == "default",
+            "unset CPU request must preserve Windows scheduler defaults");
+    for (const auto *text : {"0", "1", "8", "0xFF", "-2", " 15", "15x", "18446744073709551616"}) {
+        const auto request = parseWorkerCpuRequest(text);
+        require(request.invalid && !request.mask &&
+                    std::string(placeCurrentWorker(request).status) == "invalid_mask",
+                "reject invalid, overflowing or single-CPU masks without changing affinity");
+    }
+    require(parseWorkerCpuRequest("3").mask == 3 &&
+                parseWorkerCpuRequest("18446744073709551615").mask == UINT64_MAX,
+            "allow exact unsigned decimal masks");
+    State state;
+    auto &d = state.sources[0].delays;
+    d.record(5000, 1000, 4100, 5999);
+    d.record(5000, 6000, 6020, 6050);
+    d.record(15000, 14000, 16000, 16010);
+    d.record(25000, 22000, 25999, 27000);
+    require(d.onEntry == 1 && d.onWake == 1 && d.afterWake == 1 && d.worstSlotUs == 25000 &&
+                d.worstSampleUs == 27000 && d.worstFinalWaitUs == 25999,
+            "count each late sample once, including the 1 ms boundary");
+    const auto json = report(state);
+    require(json.find("\"late_after_final_wait_start\":1") != std::string::npos &&
+                json.find("\"prioritize_retries\":false") != std::string::npos &&
+                json.find("\"retry_older_frame_served\":0") != std::string::npos &&
+                json.find("\"sample_us\":\"27000\"") != std::string::npos &&
+                json.find("\"global_packet_gap_worst\":{\"count\":0,\"max_us\":0,\"pair\":null}") !=
+                    std::string::npos &&
+                json.find("\"global_packet_gap_breakdown\"") != std::string::npos &&
+                json.find("\"worker_placement\"") != std::string::npos,
+            "publish timing and CPU mask data even without fragment tracing");
 }
 
 void initialSubmissionVerdict() {
@@ -262,6 +341,10 @@ void liveNdiSamplingStatus() {
     const auto result = session.wait();
     require(reached && result.success && capture->packets.size() == 4,
             "three NDI samples and a delayed NACK must reach the transport");
+    // 预检四工具，首帧实为单工具，第二帧长度不变，第三帧从 CS 变为 PFA，前缀长度改变。
+    require(ndiPayloadBytes(0, c.initialNdiStatus) != ndiPayloadBytes(0, changed) &&
+                result.reportJson.find("\"capacity_checks\":3,") != std::string::npos,
+            "NDI must recheck device size or prefix change, and reuse an unchanged budget");
     const auto &packets = capture->packets;
     for (unsigned i = 0; i < 3; ++i) {
         const auto prefix = decodeNdiStatusPrefix(packets[i].payload);
@@ -345,6 +428,9 @@ void producerWaitCancellation() {
             "wake margin remains limited to one eighth of the maximum-rate period");
     require(stats[0].leadFloorUs == 2000 && stats[1].leadFloorUs == 2000,
             "50 Hz steady-state wake margin survives prompt timer returns");
+    require(wait.usedLeadUs() == 125 && wait.finalWaitUs() <= sample &&
+                (!wait.timedWait() || wait.finalWaitUs() == restarted.worstReturnUs),
+            "timing metadata must describe this slot, before lead adaptation");
     require(restarted.worstReturnUs >= restarted.worstTargetUs &&
                 restarted.overshootMaxUs == restarted.worstReturnUs - restarted.worstTargetUs,
             "wake overshoot timestamps agree");
@@ -488,6 +574,12 @@ void timedEpStalledTransport() {
                 result.reportJson.find("\"ended_reason\":\"ep_backpressure_timeout\"") != std::string::npos &&
                 capture->packets.empty() && result.nextEpId == config.initialEpId + 8,
             "a bounded timed source reports a stalled transport while its unread samples remain");
+    for (const std::string key : {"\"blocked_checks\":", "\"full_mailbox_deferrals\":"}) {
+        const auto pos = result.reportJson.find(key);
+        require(pos != std::string::npos &&
+                    std::stoull(result.reportJson.substr(pos + key.size())) > 0,
+                "report cache backpressure separately from deferred sample groups");
+    }
 }
 
 void timedEpReplay() {
@@ -592,6 +684,7 @@ void timedEpReplay() {
 void sampledEpSimulation() {
     rt::v2::Config c;
     c.ndiEnabled = false;
+    c.mailboxFastPath = true;
     checkTimedEpBackpressure(c);
     // A 20-ms group has 400 or 401 points, crosses the template boundary and needs two UDP fragments.
     c.epSimulationSampleRateHz = 20025;
@@ -600,6 +693,9 @@ void sampledEpSimulation() {
     const auto result = rt::v2::run(c, factory(capture));
     require(result.success && result.reportJson.find("\"source_kind\":\"simulated_waveform\"") != std::string::npos,
             "default sampled EP source was not used");
+    require(result.reportJson.find("\"timed_ep_admission\":{\"checks\":3,\"blocked_checks\":0,"
+                                   "\"full_mailbox_deferrals\":0}") != std::string::npos,
+            "empty polls must not query the engine on the fast path");
     const std::array<unsigned, 3> counts{400, 401, 300};
     std::size_t offset = 0, packetIndex = 0;
     std::uint64_t stream = 0;
@@ -1020,6 +1116,8 @@ void oversizedDeviceReplyOnObservedLink() {
 
 int main() {
     try {
+        fixedSampleLeadProfile();
+        workerPlacementAndSamplingDelays();
         initialSubmissionVerdict();
         liveNdiSamplingStatus();
         statusOnly();

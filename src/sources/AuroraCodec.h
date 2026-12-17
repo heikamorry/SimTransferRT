@@ -71,6 +71,8 @@ Bytes encodeBx(const Reply &);
 // 非有限坐标或长度小于 1e-9 mm 的向量没有可用姿态。
 std::optional<std::array<double, 4>>
 quaternionFromPosition(const std::array<float, 3> &positionMm) noexcept;
+// 模拟源可直接保留生成的工具记录，只在构造传输负载时编码一次。
+Reply generateSimulatedReply(std::size_t toolCount, std::uint32_t sourceFrame);
 Bytes generateSample(std::size_t toolCount, std::uint32_t sourceFrame);
 std::string asciiCommand(const std::string &command, const std::string &parameters = {});
 std::string decodeAsciiReply(const Bytes &); // 校验末尾回车及 CRC16，返回去掉校验字段和终止符的正文。

@@ -37,6 +37,19 @@ void bodyCrc(rt::Bytes &b) {
     rt::writeLe16(b.data() + b.size() - 2, rt::aurora::crc16(b.data() + 6, b.size() - 8));
 }
 
+void testCrc16Table() {
+    std::array<std::uint8_t, 256> bytes{};
+    std::uint16_t reference = 0;
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        // 逐位推进旧算法，每个前缀的最后一次查表分别覆盖 0 到 255。
+        bytes[i] = std::uint8_t(i ^ reference);
+        reference ^= bytes[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            reference = std::uint16_t((reference >> 1) ^ ((reference & 1) ? 0xa001 : 0));
+        require(rt::aurora::crc16(bytes.data(), i + 1) == reference, "CRC16 bitwise equivalence");
+    }
+}
+
 // 用四元数的旋转矩阵验证 R(q) 的第三列等于单位径向量，独立于生成器的求解公式。
 template <class T>
 void requireRadial(const std::array<T, 4> &q, const std::array<float, 3> &p, double tolerance) {
@@ -135,13 +148,86 @@ void testSimulatedBxPoses() {
         previous = decoded;
     }
 }
+
+void testSimulationMatchesDecodedSamples() {
+    using namespace rt::aurora;
+    std::atomic<bool> cancel{false};
+    const auto first = encodeSingleValidTool(1, {0, 0, 100}, 0, 0x31, {1, 0, 0, 0}, 0.1f);
+    require(generateSample(1, 0) == rt::Bytes(first.begin(), first.end()),
+            "first simulated BX matches the fixed-layout encoder byte for byte");
+    for (const auto count : {0u, 1u, 4u, 255u}) {
+        auto source = simulationSourceFactory(count, 60)();
+        for (int run = 0; run < 2; ++run) {
+            source->start(cancel);
+            SampleTracker reference;
+            for (const auto frame : {0u, 8u, 16u}) {
+                const auto readyUs = std::uint64_t(1000 + frame);
+                const auto sample = source->read(
+                    [readyUs] {
+                        return readyUs;
+                    },
+                    cancel);
+                const auto decoded = reference.observe(generateSample(count, frame), readyUs);
+                require(sample.bytes == decoded.bytes && encodeBx(sample.reply) == decoded.bytes,
+                        "simulation retains exact BX bytes and corresponding tool records");
+                require(sample.hostReadyUs == readyUs && !sample.sourceTime &&
+                            sample.newSourceFrame == decoded.newSourceFrame &&
+                            sample.semanticChange == decoded.semanticChange &&
+                            sample.toolTimes.size() == count,
+                        "simulation and decoded sample semantics match on start and restart");
+                for (std::size_t i = 0; i < sample.toolTimes.size(); ++i) {
+                    const auto &tool = sample.toolTimes[i];
+                    require(tool.handle == i + 1 && tool.counter.unwrapped == frame &&
+                                !tool.counter.duplicate && !tool.counter.reset &&
+                                !tool.counter.missingSamples && !tool.sourceTime,
+                            "simulation exposes each synchronized counter without a device clock");
+                }
+            }
+            source->shutdown();
+        }
+    }
+}
+
+void testHandleChanges() {
+    using namespace rt::aurora;
+    SampleTracker tracker;
+    auto pair = generateSimulatedReply(2, 0xfffffff8u);
+    pair.tools[0].handle = 0;
+    pair.tools[1].handle = 255;
+    tracker.observe(encodeBx(pair), 1);
+    auto disabled = pair;
+    disabled.tools[1].status = HandleStatus::Disabled;
+    const auto one = tracker.observe(encodeBx(disabled), 2);
+    require(one.semanticChange && !one.newSourceFrame && one.toolTimes.size() == 1,
+            "disabled handle preserves the other counter and changes status");
+    for (auto &tool : pair.tools)
+        tool.frameNumber = 0;
+    const auto wrapped = tracker.observe(encodeBx(pair), 3);
+    require(wrapped.toolTimes.size() == 2 &&
+                wrapped.toolTimes[0].counter.unwrapped == 0x100000000ull &&
+                wrapped.toolTimes[1].counter.unwrapped == 0x100000000ull,
+            "present but disabled handles preserve counter history through wrap");
+    tracker.observe(encodeBx(Reply{}), 4);
+    const auto restored = tracker.observe(encodeBx(pair), 5);
+    require(restored.newSourceFrame && restored.toolTimes.size() == 2 &&
+                restored.toolTimes[0].counter.unwrapped == 0 &&
+                restored.toolTimes[1].counter.unwrapped == 0,
+            "removed handles start fresh on return");
+    pair.tools[0].handle = 255;
+    rejects([&] {
+        encodeBx(pair);
+    });
+}
 } // 匿名命名空间结束
 
 int main() {
     using namespace rt::aurora;
     try {
+        testCrc16Table();
         testRadialQuaternion();
         testSimulatedBxPoses();
+        testSimulationMatchesDecodedSamples();
+        testHandleChanges();
         // 用已知 ASCII 和 CRC16 参考值验证算法本身，随后再测试编码和解码，
         // 避免同一错误在往返中互相抵消。
         const std::string okay = "OKAY";
@@ -420,6 +506,7 @@ int main() {
                 "replay preserves recorded bytes and pose");
         loop->shutdown();
         unsigned stopCommands = 0;
+        bool corruptBx = false;
         Exchange hardware = [&](const std::string &cmd, std::uint32_t timeout,
                                 const std::atomic<bool> &token) {
             require(!token && timeout > 0, "device factory bounded exchange");
@@ -435,8 +522,12 @@ int main() {
                 return ascii("mock firmware");
             if (cmd.rfind("PHSR:", 0) == 0)
                 return ascii("00");
-            if (cmd.rfind("BX:", 0) == 0)
-                return recordedBx;
+            if (cmd.rfind("BX:", 0) == 0) {
+                auto reply = recordedBx;
+                if (corruptBx)
+                    reply.back() ^= 1;
+                return reply;
+            }
             if (cmd.rfind("TSTOP:", 0) == 0)
                 ++stopCommands;
             return ascii("OKAY");
@@ -472,6 +563,17 @@ int main() {
                 "common clock and host clock remain distinct");
         mapped->shutdown();
         require(stopCommands == 2, "device factory explicit shutdown idempotence");
+        corruptBx = true;
+        auto corruptDevice = deviceSourceFactory(hardware)();
+        corruptDevice->start(cancel);
+        rejects([&] {
+            corruptDevice->read(
+                [] {
+                    return std::uint64_t(1400);
+                },
+                cancel);
+        });
+        corruptDevice->shutdown();
         auto badReply = generateSample(1, 0);
         badReply.back() ^= 1;
         auto badReplay = replaySourceFactory(std::move(badReply))();

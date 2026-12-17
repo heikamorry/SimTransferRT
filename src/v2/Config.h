@@ -4,6 +4,17 @@
 #include <string>
 
 namespace rt::v2 {
+// 未显式配置时先兼容原有进程环境变量。两项可以独立选用自动或手动模式。
+enum class CpuMode { Environment, Automatic, System, Manual };
+enum class LeadMode { Environment, Automatic, Fixed };
+struct SchedulingOptions {
+    CpuMode cpu = CpuMode::Environment;
+    std::uint64_t allowedMask = 0;
+    LeadMode lead = LeadMode::Environment;
+    unsigned fixedNdiUs = 2000;
+    unsigned fixedEpUs = 2000;
+};
+
 // 一次发送会话的配置。NDI 和 EP 分别维护采样频率、初始帧号与相位，STATUS 另用独立的序号。
 struct Config {
     std::string runId;  //run identifer,表示一次发送会话
@@ -17,7 +28,7 @@ struct Config {
     unsigned linkMbps = 1000;   //默认链接速度
     unsigned observedLinkMbps = 0;  //检测连接速度
     unsigned pathLimitMbps = 0;     //链接限速
-    unsigned sampleLeadCapUs = 2000;    //采样线程提前唤醒时间，微秒
+    unsigned sampleLeadCapUs = 2000;    // 兼容原有显式上限。默认自适应从 2 ms 起步。
     unsigned ndiHandoffGuardUs = 0;     //NDI采样交接提前量
     bool allowOversubscribed = false;   //允许超载运行(1、负载超出链路的贷款预算。2、帧的预计发送耗时超过时限)
     bool mailboxFastPath = true;    //启用帧交接队列的快速路径
@@ -49,6 +60,9 @@ struct Config {
     // 便于验收时区分人为丢包与发送错误。
     FaultConfig faults;     //故障配置
     std::uint8_t faultModule = 2;   //故障注入的目标模块，1选中NDI，2选中EP
+    bool prioritizeRetries = false; // 仅按需改变补发之间的顺序，默认仍按请求到达顺序处理。
+    bool sampleLeadCapExplicit = false; // 显式指定的命令行上限优先于进程的双路固定提前量。
+    SchedulingOptions scheduling;
 
     unsigned epSampleRateHz() const {
         if (!epReplayFile.empty())

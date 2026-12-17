@@ -1,4 +1,4 @@
-#include "v2/Runner.h"
+﻿#include "v2/Runner.h"
 #include "v2/RunnerReport.h"
 #include "v2/Engine.h"
 #include "v2/ProducerWait.h"
@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -33,6 +34,20 @@ namespace {
 using runner_detail::SourceStats;
 using runner_detail::State;
 using runner_detail::TraceClock;
+using runner_detail::AdaptivePlacement;
+using runner_detail::Worker;
+
+// 只接受精确的单字符 1。未设置和无效值都不会改变默认补发顺序。
+bool prioritizeRetriesFromEnvironment() noexcept {
+#ifdef _WIN32
+    char value[2]{};
+    return GetEnvironmentVariableA("SIMTRANSFER_PRIORITIZE_RETRIES", value, sizeof(value)) == 1 &&
+           value[0] == '1';
+#else
+    const auto *value = std::getenv("SIMTRANSFER_PRIORITIZE_RETRIES");
+    return value && value[0] == '1' && !value[1];
+#endif
+}
 
 struct SenderWait {
     const char *kind = nullptr;
@@ -202,9 +217,13 @@ struct SourceMailbox {
     }
 
     // 消费者先移动帧，再用 release 归还槽位。生产者对读游标执行 acquire 后才可覆盖已经腾出的空间。
-    PreparedPtr pop(std::uint64_t *publishedUs = nullptr) {
+    template <class Allow>
+    PreparedPtr popIf(Allow &&allow, std::uint64_t *publishedUs = nullptr) {
         const auto r = read.load(std::memory_order_relaxed);
         if (r == write.load(std::memory_order_acquire))
+            return {};
+        // No cache lookup for an empty mailbox. Never release the slot on backpressure.
+        if (!allow())
             return {};
         auto frame = std::move(ring[r % ring.size()]);
         if (publishedUs)
@@ -372,23 +391,26 @@ struct Session::Impl {
     void execute(Config c);
     void source(Config c, unsigned id, std::uint64_t origin, SourceMailbox &mail,
                 std::size_t ndiBytes, std::size_t epBytes,
-                const std::atomic<unsigned> &observedRate);
+                const std::atomic<unsigned> &observedRate, AdaptivePlacement &placement,
+                FixedSampleLead fixedLead);
 };
 
 // 每个启用的源在自己的线程中按计划采样、准备完整帧并交给邮箱。
 // 唯一的发送线程负责跨模块选包及套接字操作。
 void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMailbox &mail,
                            std::size_t ndiBytes, std::size_t epBytes,
-                           const std::atomic<unsigned> &observedRate) {
+                           const std::atomic<unsigned> &observedRate, AdaptivePlacement &placement,
+                           FixedSampleLead fixedLead) {
     SourceStats stats;
     stats.nextId = id == 1 ? c.initialNdiId : c.initialEpId;
     TimingHistogram interval;
     TimingHistogram deviation;
     TimingHistogram late;
-    if (c.handoffTrace || c.fragmentTrace)
-        stats.producerTid = nativeThreadId();
+    stats.producerTid = nativeThreadId();
     std::unique_ptr<rt::aurora::INdiSource> ndi;
+    const auto role = id == NdiModule ? Worker::Ndi : Worker::Ep;
     auto publish = [&] {
+        placement.restoreIfNeeded(role, stats.placement, !stopRequested);
         stats.intervals = interval.summary();
         stats.deviation = deviation.summary();
         stats.lateness = late.summary();
@@ -440,8 +462,12 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
         if (id == NdiModule && c.ndiStatusEnabled)
             payload = ndiPayloadBytes(payload, c.initialNdiStatus);
         stats.payloadBytes = payload;
+        // c、epBytes 在本生产线程内不变。缓存键必须来自实际预检的同一次读数。
+        auto checkedRate = observedRate.load();
+        auto checkedBytes = payload;
         const auto check = preflight(c, id == 1 ? payload : ndiBytes, id == 2 ? payload : epBytes,
-                                     observedRate.load());
+                                     checkedRate);
+        stats.capacityChecks = 1;
         if (!check.feasible && !c.allowOversubscribed)
             throw std::runtime_error(check.reason);
         std::optional<StaticEpPayload> epTemplate;
@@ -449,8 +475,21 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
             epTemplate.emplace(replay.empty() ? std::move(ep) : std::move(replay));
         const auto hz = id == 1 ? c.ndiHz : (timed ? std::min(c.epHz, c.epSampleRateHz()) : c.epHz);
         const auto phase = id == 1 ? c.ndiPhaseUs : c.epPhaseUs;
+        if (placement.monitoring())
+            stats.timing.enable();
+        const auto nominal = static_cast<std::uint64_t>(std::llround(1000000.0 / hz));
+        stats.placement = placement.place(role);
+        const auto requested = id == NdiModule ? fixedLead.ndiUs : fixedLead.epUs;
+        const bool useConfig = c.sampleLeadCapExplicit || c.sampleLeadCapUs != 2000;
         ProducerWait sampleWait(producerStop, stats.wait, hz, ProducerWait::Timer::Automatic,
-                                c.sampleLeadCapUs);
+                                c.sampleLeadCapUs, useConfig ? 0u : requested,
+                                !useConfig && !requested && !fixedLead.invalid);
+        if (fixedLead.invalid)
+            stats.wait.leadMode = "invalid_request";
+        else if (useConfig && requested) {
+            stats.wait.requestedFixedUs = requested;
+            stats.wait.leadMode = "explicit_cap";
+        }
         const bool ringPath = c.mailboxFastPath && !c.handoffTrace;
         std::uint64_t slot = 0;
         std::uint64_t previous = 0;
@@ -468,13 +507,14 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
             const auto nextDue = timed ? (timed->finished() ? 0 : timed->dueUs()) :
                                         origin + phase + (slot * 1000000ULL) / hz;
             if (ringPath) {
-                mail.nextSample.store(nextDue, std::memory_order_release);
                 if (p) {
                     const auto depth = mail.push(std::move(p), c.fragmentTrace && id == 1);
                     if (!depth)
                         ++stats.queueDrops;
                     stats.queueHighWater = std::max<std::uint64_t>(stats.queueHighWater, depth);
                 }
+                // 读到下一采样点时，本帧必须已可见，避免发送端把正在入队的帧误判为空闲。
+                mail.nextSample.store(nextDue, std::memory_order_release);
                 wake.notify();
             } else {
                 auto ticket = c.handoffTrace && p ? std::make_shared<TraceTicket>() : nullptr;
@@ -501,6 +541,11 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                 publish();
                 nextStatsUs = now + 100000;
             }
+            // 先交付本帧并唤醒发送端。不能侵占下一帧的提前唤醒区间或在收尾时切换。
+            if (placement.pending(role) && !stopRequested && !stats.skipped && !stats.queueDrops &&
+                nextDue > stats.wait.leadUs && (!c.durationUs || nextDue < origin + c.durationUs) &&
+                (!c.frameLimit || stats.sampled < c.frameLimit))
+                placement.switchIfSafe(role, stats.placement, nextDue - stats.wait.leadUs);
         };
         while (!stopRequested.load(std::memory_order_acquire)) {
             if (timed && timed->finished())
@@ -512,6 +557,7 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
             if (c.frameLimit && stats.sampled >= c.frameLimit)
                 break;
             std::uint64_t now = 0;
+            const auto entryCpu = stats.timing.counts.empty() ? 0 : runner_detail::processorIndex();
             if (!sampleWait.until(planned, now))
                 break;
             if (!timed && c.durationUs && now >= origin + c.durationUs) {
@@ -532,6 +578,7 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                     full = mail.queue.size() == 4;
                 }
                 if (full) {
+                    ++stats.mailboxDeferrals;
                     timed->retryWhenSpaceAvailable(now);
                     continue;
                 }
@@ -539,15 +586,19 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
             // 这里的 sampled 取自等待器的实际返回时刻，接下来才调用 ndi->read。
             // 它衡量主机生产线程何时开始本轮采样。
             const auto sampled = now;
+            if (!stats.timing.counts.empty())
+                stats.timing.record(runner_detail::processorIndex(), planned,
+                                    sampled > planned ? sampled - planned : 0, entryCpu,
+                                    sampleWait.finalWaitUs(), sampleWait.usedLeadUs());
             ++stats.sampled;
             if (!stats.firstSampleUs)
                 stats.firstSampleUs = sampled;
             stats.lastSampleUs = sampled;
             late.add(sampled > planned ? sampled - planned : 0, 999);
+            stats.delays.record(planned, sampleWait.enteredUs(), sampleWait.finalWaitUs(), sampled);
             if (previous) {
                 const auto gap = sampled - previous;
                 interval.add(gap);
-                const auto nominal = static_cast<std::uint64_t>(std::llround(1000000.0 / hz));
                 deviation.add(gap > nominal ? gap - nominal : nominal - gap, 999);
             }
             previous = sampled;
@@ -607,11 +658,16 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
                 if (prefix)
                     frame.bytes.insert(frame.bytes.begin(), prefix->begin(), prefix->end());
                 stats.payloadBytes = frame.bytes.size();
-                const auto currentBudget =
-                    preflight(c, frame.bytes.size(), epBytes, observedRate.load());
-                if (!currentBudget.feasible && !c.allowOversubscribed)
-                    throw std::runtime_error("NDI observed length fails capacity screening: " +
-                                             currentBudget.reason);
+                const auto rate = observedRate.load();
+                if (stats.payloadBytes != checkedBytes || rate != checkedRate) {
+                    const auto budget = preflight(c, stats.payloadBytes, epBytes, rate);
+                    ++stats.capacityChecks;
+                    if (!budget.feasible && !c.allowOversubscribed)
+                        throw std::runtime_error("NDI observed length fails capacity screening: " +
+                                                 budget.reason);
+                    checkedRate = rate;
+                    checkedBytes = stats.payloadBytes;
+                }
             }
             frame.frameId = stats.nextId++;
             // 这里 ready 传零，要求 prepareFrame 在分片完成后记录就绪时刻。
@@ -653,6 +709,9 @@ void Session::Impl::source(Config c, unsigned id, std::uint64_t origin, SourceMa
 
 void Session::Impl::execute(Config c) {
     State local;
+    c.prioritizeRetries = c.prioritizeRetries || prioritizeRetriesFromEnvironment();
+    const auto fixedLead = resolveFixedSampleLead(c);
+    AdaptivePlacement placement;
 #ifdef _WIN32
     // 会话退出时，这个专用发送线程也会终止。
     local.senderPriorityRaised =
@@ -661,10 +720,13 @@ void Session::Impl::execute(Config c) {
         local.senderPriorityError = GetLastError();
 #endif
     local.config = c;
+    local.customNdiSource = c.ndiEnabled && bool(ndiFactory);
     std::array<SourceMailbox, 2> sources;
     std::array<std::thread, 2> producers;
     if (c.handoffTrace || c.fragmentTrace)
         local.traceClock = captureTraceClock();
+    else
+        local.traceClock.senderTid = nativeThreadId();
     sources[0].stats.nextId = c.initialNdiId;
     sources[1].stats.nextId = c.initialEpId;
     local.engine.nextStatusSequence = c.initialStatusSequence;
@@ -677,6 +739,7 @@ void Session::Impl::execute(Config c) {
     std::mutex observationMutex;
     LinkObservation latestObservation;
     auto publish = [&](const Engine *engine) -> std::shared_ptr<const State> {
+        placement.restoreIfNeeded(Worker::Sender, local.senderPlacement, !local.finished);
         {
             std::lock_guard<std::mutex> lock(observationMutex);
             if (latestObservation.observedAtUs)
@@ -701,6 +764,9 @@ void Session::Impl::execute(Config c) {
         }
         const auto now = rt::monotonicUs();
         next->elapsedUs = local.startedUs && now > local.startedUs ? now - local.startedUs : 0;
+        if (local.finished)
+            placement.finish(*next);
+        next->placementReport = placement.report();
         publishState(next);
         return next;
     };
@@ -745,18 +811,44 @@ void Session::Impl::execute(Config c) {
         local.asynchronous = local.sendApi.find("async_send_to") != std::string::npos;
         engineOwner = std::make_unique<Engine>(c, local.link.mbps);
         auto &engine = *engineOwner;
+        // 此时后端、实际链路和负载已知。在确定首个采样时刻以前完成所有配置文件访问。
+        local.workerCpuRequest = placement.start(local, fixedLead);
+        if (placement.monitoring())
+            engine.enableDispatchTiming();
+        local.senderPlacement = placement.place(Worker::Sender);
         local.startedUs = rt::monotonicUs() + 50000;
         for (unsigned i = 0; i < 2; ++i)
             producers[i] = std::thread([&, i, initialNdi = knownNdiBytes,
                                         initialEp = knownEpBytes] {
-                source(c, i + 1, local.startedUs, sources[i], initialNdi, initialEp, observedRate);
+                source(c, i + 1, local.startedUs, sources[i], initialNdi, initialEp, observedRate,
+                       placement, fixedLead);
             });
         observer = std::thread([&] {
+#ifdef _WIN32
+            if (placement.monitoring())
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+            using Clock = std::chrono::steady_clock;
+            auto nextObservation = Clock::now();
             while (!observerStop) {
-                for (unsigned n = 0; n < 10 && !observerStop; ++n)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                // 使用绝对截止点，避免把查询耗时和每次唤醒误差累加到下一秒。
+                nextObservation += std::chrono::seconds(1);
+                if (nextObservation <= Clock::now())
+                    nextObservation = Clock::now() + std::chrono::seconds(1);
+                while (!observerStop && Clock::now() < nextObservation)
+                    std::this_thread::sleep_until(std::min(nextObservation, Clock::now() +
+                                                           std::chrono::milliseconds(100)));
                 if (observerStop)
                     break;
+                // 复用低频链路观察线程，仅在短临界区内取得已发布的快照引用。
+                if (placement.monitoring()) {
+                    std::shared_ptr<const State> current;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        current = state;
+                    }
+                    placement.observe(*current);
+                }
                 try {
                     auto observation = observe(c);
                     if (observation.mbps)
@@ -813,12 +905,20 @@ void Session::Impl::execute(Config c) {
                 std::uint64_t nextSample = 0;
                 // 定时 EP 已为这些采样点分配连续下标。引擎满时让帧留在邮箱，
                 // 邮箱满后生产者会推迟读取下一组采样点。
-                const bool canDequeue = i + 1 != EpModule || !timedEp || engine.canSubmit(EpModule);
+                const auto allowed = [&] {
+                    if (i + 1 != EpModule || !timedEp)
+                        return true;
+                    ++local.epAdmissionChecks;
+                    const bool ok = engine.canSubmit(EpModule);
+                    if (!ok)
+                        ++local.epAdmissionBlocked;
+                    return ok;
+                };
                 if (ringPath) {
-                    if (canDequeue)
-                        p = sources[i].pop(c.fragmentTrace && i == 0 ? &publishedUs : nullptr);
+                    p = sources[i].popIf(allowed, c.fragmentTrace && i == 0 ? &publishedUs : nullptr);
                     nextSample = sources[i].nextSample.load(std::memory_order_acquire);
                 } else {
+                    const bool canDequeue = allowed();
                     auto &sourceBox = sources[i];
                     std::lock_guard<std::mutex> lock(sourceBox.mutex);
                     if (!sourceBox.queue.empty()) {
@@ -940,6 +1040,7 @@ void Session::Impl::execute(Config c) {
                 lastServiceUs = rt::monotonicUs();
                 dispatchesSinceService = 0;
                 IncomingDatagram incoming;
+                bool feedbackEmpty = false;
                 // 每轮反馈服务有包数和耗时上限。读取错误、队列为空和来源不符分别记账，
                 // 只有匹配的反馈才送入补发调度。
                 for (unsigned n = 0;
@@ -953,6 +1054,7 @@ void Session::Impl::execute(Config c) {
                         break;
                     }
                     if (outcome == ReceiveOutcome::Empty) {
+                        feedbackEmpty = true;
                         ++local.feedbackEmptyPolls;
                         break;
                     }
@@ -1023,6 +1125,24 @@ void Session::Impl::execute(Config c) {
                     break;
                 }
                 packetDue = engine.nextDueUs(); // 处理刚收到的反馈后，补发队列里可能已经出现新工作。
+                // 只在轮询完反馈且所有发送工作已排空时处理请求，不在分片间隙换核。
+                if (placement.pending(Worker::Sender) && feedbackEmpty && !sent && !finishing &&
+                    !done && !stopRequested && !abortRequested && !hasStatus && !udp->inFlight() &&
+                    packetDue == UINT64_MAX) {
+                    const auto ndiNext = sources[0].nextSample.load(std::memory_order_acquire);
+                    const auto epNext = sources[1].nextSample.load(std::memory_order_acquire);
+                    const auto deadline =
+                        std::min({nextStatus, stopAt,
+                                  c.ndiEnabled ? (ndiNext > ndiLeadUs ? ndiNext - ndiLeadUs : 0)
+                                               : UINT64_MAX,
+                                  c.epEnabled ? epNext : UINT64_MAX});
+                    if (sources[0].empty(ringPath) && sources[1].empty(ringPath) &&
+                        ndiNext == sources[0].nextSample.load(std::memory_order_acquire) &&
+                        epNext == sources[1].nextSample.load(std::memory_order_acquire) &&
+                        nextService(packetDue) > rt::monotonicUs() + 200 &&
+                        placement.switchIfSafe(Worker::Sender, local.senderPlacement, deadline))
+                        continue; // 重新读取队列和所有时限，不沿用切换前的时钟。
+                }
             }
             // step 读钟之后节拍可能刚好到期。只有在已到期仍未取得发送机会时，才采用保护性的重试间隔。
             if (packetDue <= now && (sent || packetDue > stepUs))
@@ -1080,7 +1200,8 @@ void Session::Impl::execute(Config c) {
         std::lock_guard<std::mutex> lock(sourceBox.mutex);
         sourceBox.stats.queueDrops += sourceBox.queue.size();
         sourceBox.queue.clear();
-        while (sourceBox.pop())
+        // 工作线程已退出，清空剩余槽位不再受引擎接纳条件限制。
+        while (sourceBox.popIf([] { return true; }))
             ++sourceBox.stats.queueDrops;
     }
     {

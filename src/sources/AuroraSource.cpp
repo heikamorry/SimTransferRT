@@ -1,8 +1,8 @@
 #include "sources/AuroraSource.h"
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <limits>
-#include <set>
 #include <sstream>
 
 namespace rt::aurora {
@@ -71,13 +71,15 @@ SourceSample SampleTracker::observe(Bytes b, std::uint64_t hostReadyUs) {
     s.hostReadyUs = hostReadyUs;
     s.semanticChange = b != previous_;
     s.bytes = std::move(b);
-    previous_ = s.bytes;
-    std::set<std::uint8_t> current;
+    if (s.semanticChange)
+        previous_ = s.bytes;
+    s.toolTimes.reserve(s.reply.tools.size());
+    std::array<bool, 256> current{};
     std::optional<std::uint64_t> commonCounter;
     bool uniform = true;
     bool reset = false;
     for (const auto &t : s.reply.tools) {
-        current.insert(t.handle);
+        current[t.handle] = true;
         if (t.status == HandleStatus::Disabled)
             continue;
         auto o = counters_[t.handle].observe(t.frameNumber);
@@ -90,7 +92,7 @@ SourceSample SampleTracker::observe(Bytes b, std::uint64_t hostReadyUs) {
         s.toolTimes.push_back({t.handle, o, std::nullopt});
     }
     for (auto it = counters_.begin(); it != counters_.end();)
-        if (!current.count(it->first))
+        if (!current[it->first])
             it = counters_.erase(it);
         else
             ++it;
@@ -130,12 +132,14 @@ std::vector<unsigned> handles(const std::string &s) {
     if (s.size() != 2 + 5 * n)
         throw ProtocolError("Aurora handle list length mismatch");
     std::vector<unsigned> v;
-    std::set<unsigned> seen;
+    v.reserve(n);
+    std::array<bool, 256> seen{};
     for (unsigned i = 0; i < n; ++i) {
         auto h = number(s.substr(2 + 5 * i, 2));
         number(s.substr(4 + 5 * i, 3));
-        if (!seen.insert(h).second)
+        if (seen[h])
             throw ProtocolError("Aurora duplicate enumerated handle");
+        seen[h] = true;
         v.push_back(h);
     }
     return v;

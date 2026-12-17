@@ -76,9 +76,9 @@ cmake --install build\windows-release --prefix dist\model-preview
 
 ### Windows x64 Release
 
-当前源码版本为 **v0.3.4**。NDI 模拟器在每次采样时，根据各工具的全局 XYZ 独立计算径向四元数。接收端可在 NDI 工具表中按 Handle 查看位置和 WXYZ。
+当前源码版本为 **v0.3.5**。NDI 模拟器在每次采样时，根据各工具的全局 XYZ 独立计算径向四元数。接收端可在 NDI 工具表中按 Handle 查看位置和 WXYZ。
 
-上一版的 [v0.3.3 发布说明](docs/RELEASE_0.3.3.md) 和 [v0.3.3 安装包](https://github.com/heikamorry/SimTransferRT/releases/tag/v0.3.3) 仍可查阅。
+早期版本的 [v0.3.3 发布说明](docs/RELEASE_0.3.3.md) 和 [v0.3.3 安装包](https://github.com/heikamorry/SimTransferRT/releases/tag/v0.3.3) 仍可查阅。
 
 在配好上述依赖的 x64 Windows 构建机上安装 Python 3.11 或更新版本及 .NET SDK 9 或更新版本，运行：
 
@@ -113,6 +113,8 @@ build\windows-release\SimRtProbe.exe --protocol v2 --transport native --duration
 ## GUI 功能与手工测试
 
 ### 1. 发送与网络
+
+Windows 普通用户可以直接发送。打开 **采样与调度** 可选择自动选核、系统调度或手动指定允许的逻辑处理器。自动模式在首次传输中即可学习并择机切换。经过两轮对照，确认有收益的范围可在下次同类发送时复用。没有收益或交付异常时恢复系统调度。NDI 和 EP 默认各从 2 ms 开始自适应，也可固定。界面设置只对本次打开的程序生效。详见[选核、唤醒余量和回退规则](docs/V2_JITTER_TUNING.md)。
 
 1. 目标填 `127.0.0.1`，数据端口 `5650`，命令端口 `5500`；网络档位选 `1GbE`。
 2. 默认 NDI 模拟 4 个工具，每秒 60 帧。电生理使用面板的 **电生理采样率**，默认每秒 2,000 点，每秒组 50 帧。发送端自动计算每帧字节数。固定字节负载压测可用命令行 `--ep-bytes 1048576`。

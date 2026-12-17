@@ -10,11 +10,13 @@
 #include "sources/EpWaveformData.h"
 #include "sources/AuroraCodec.h"
 #include "support/V2CliOptions.h"
+#include "v2/WorkerPlacement.h"
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QDir>
+#include <QDialog>
 #include <QFile>
 #include <QIcon>
 #include <QJsonArray>
@@ -161,6 +163,142 @@ void iconIdentity() {
             headerMark = true;
     }
     require(headerMark, "header mark missing");
+}
+
+void schedulingSettings() {
+    using namespace rt::v2;
+    rt::V2Window w;
+    const auto folder = qEnvironmentVariable("SIM_SCHEDULING_SCREENSHOTS");
+    if (!folder.isEmpty()) {
+        w.resize(1200, 850);
+        w.show();
+    }
+    auto capture = [&](QWidget *widget, const char *name) {
+        if (!folder.isEmpty()) {
+            QApplication::processEvents();
+            require(widget->grab().save(QDir(folder).filePath(name)), "native capture failed");
+        }
+    };
+    auto *button = child<QPushButton>(w, "v2Scheduling");
+    auto open = [&] {
+        button->click();
+        auto *d = child<QDialog>(w, "v2SchedulingDialog");
+        require(d->isVisible(), "scheduling dialog did not open");
+        return d;
+    };
+    auto closeDialog = [&](QDialog *d, const char *name) {
+        auto *action = d->findChild<QPushButton *>(name);
+        require(action && action->isEnabled(), "scheduling action unavailable");
+        action->click();
+        require(!d->isVisible(), "scheduling dialog did not close");
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    auto *dialog = open();
+    auto *cpu = child<QComboBox>(w, "v2CpuMode");
+    auto *lead = child<QComboBox>(w, "v2LeadMode");
+    auto *ndi = child<QSpinBox>(w, "v2NdiFixedLead");
+    auto *ep = child<QSpinBox>(w, "v2EpFixedLead");
+    auto *field = child<QLineEdit>(w, "v2CpuList");
+    auto *apply = dialog->findChild<QPushButton *>("primary");
+    child<QPushButton>(w, "v2SchedulingReset")->click();
+    require(apply && !field->isEnabled() && !ep->isEnabled() && !ndi->isEnabled() &&
+                ndi->value() == 2000 && ep->value() == 2000, "auto defaults incorrect");
+    capture(dialog, "auto.png");
+    const auto manual = cpu->findData(int(CpuMode::Manual));
+    std::uint64_t mask = 0;
+    if (manual >= 0) {
+        cpu->setCurrentIndex(manual);
+        require(field->isEnabled(), "manual list stayed disabled");
+        for (const auto *bad : {"0", "4-2", "1,64", "1,1", "0,,2", "1;2", "0xff"}) {
+            field->setText(bad);
+            require(!apply->isEnabled(), "bad mask could reach the session");
+        }
+        capture(dialog, "invalid.png");
+        mask = runner_detail::manualCpuAvailability();
+        QStringList allowed;
+        for (unsigned i = 0; i < 64; ++i)
+            if (mask & (1ULL << i))
+                allowed << QString::number(i);
+        if ((mask & 15) == 15) {
+            field->setText("0,2-3");
+            mask = 13;
+        } else
+            field->setText(allowed.join(','));
+        require(apply->isEnabled(), "valid mask rejected");
+    }
+    lead->setCurrentIndex(lead->findData(int(LeadMode::Fixed)));
+    require(ndi->isEnabled() && ep->isEnabled(), "fixed leads unavailable");
+    ndi->setValue(2250);
+    ep->setValue(2100);
+    capture(dialog, "manual.png");
+    closeDialog(dialog, "primary");
+    auto committed = w.selectedConfig().scheduling;
+    require(committed.lead == LeadMode::Fixed && committed.fixedNdiUs == 2250 &&
+                committed.fixedEpUs == 2100 && committed.allowedMask == mask,
+            "dialog values lost in sender config");
+    capture(&w, "sender.png");
+    dialog = open();
+    child<QPushButton>(w, "v2SchedulingReset")->click();
+    closeDialog(dialog, "v2SchedulingCancel");
+    require(w.selectedConfig().scheduling.fixedNdiUs == 2250, "cancel committed a draft");
+    dialog = open();
+    child<QPushButton>(w, "v2SchedulingReset")->click();
+    cpu = child<QComboBox>(w, "v2CpuMode");
+    cpu->setCurrentIndex(cpu->findData(int(CpuMode::System)));
+    closeDialog(dialog, "primary");
+    require(w.selectedConfig().scheduling.cpu == CpuMode::System &&
+                w.selectedConfig().scheduling.lead == LeadMode::Automatic,
+            "system scheduling did not remain independent of lead");
+    w.setSenderControlsLocked(true);
+    require(!button->isEnabled(), "scheduling edited during transmission");
+    auto *status = child<QLabel>(w, "v2SchedulingStatus");
+    const QJsonObject wait{{"lead_initial_us", 2000}, {"lead_us", 2000}};
+    const QJsonObject module{{"producer_wait", wait}};
+    const QJsonObject modules{{"1", module}, {"2", module}};
+    QJsonObject plan{{"mode", "auto"}, {"reason", "switch_pending"}, {"pending_excluded", "0:3"}};
+    plan["target_worker"] = "ndi";
+    auto showPlan = [&] {
+        w.presentSenderReport(QJsonObject{{"worker_placement", plan}, {"modules", modules}});
+    };
+    showPlan();
+    require(status->text().contains(QStringLiteral("等待切换")) && status->toolTip().contains("0:3") &&
+                status->toolTip().contains(QStringLiteral("NDI 采样线程")),
+            "pending plan presented as active");
+    plan["target_worker"] = "sender";
+    showPlan();
+    require(status->toolTip().contains(QStringLiteral("UDP 发送线程")), "missing target role");
+    plan["target_worker"] = "ndi";
+    plan.remove("pending_excluded");
+    plan["reason"] = "validating";
+    plan["validation_windows"] = 1;
+    plan["switches"] = 1;
+    plan["excluded"] = "0:3";
+    showPlan();
+    require(status->text().contains("1/2") && status->toolTip().contains("0:3"),
+            "online trial progress missing");
+    capture(&w, "validating.png");
+    plan["reason"] = "verified";
+    showPlan();
+    require(status->text().contains(QStringLiteral("已验证")), "verification missing");
+    plan["reason"] = "soft_selection";
+    plan["reused"] = true;
+    showPlan();
+    require(status->text().contains(QStringLiteral("复用")), "reused plan not identified");
+    plan["rollback"] = true;
+    plan["reason"] = "timing_regression";
+    plan["sender"] = QJsonObject{{"status", "soft_applied"}};
+    showPlan();
+    require(status->text().contains(QStringLiteral("恢复系统调度中")), "early rollback confirmation");
+    plan["sender"] = QJsonObject{{"status", "restored"}};
+    showPlan();
+    require(status->text().contains(QStringLiteral("已恢复系统调度")) &&
+                !status->toolTip().contains("0:3"), "rollback showed obsolete CPU selection");
+    capture(&w, "rollback.png");
+    plan["reason"] = "cooldown";
+    showPlan();
+    require(status->text().contains(QStringLiteral("冷却中")), "cooldown hidden by rollback");
+    w.setSenderControlsLocked(false);
+    require(button->isEnabled(), "dialog stayed locked");
 }
 
 void settingsAndLocking() {
@@ -1052,6 +1190,14 @@ int main(int argc, char **argv) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
     try {
+        if (app.arguments().contains("--scheduling-only")) {
+            QFile style(":/styles/light.qss");
+            require(style.open(QIODevice::ReadOnly), "production stylesheet unavailable");
+            app.setStyleSheet(QString::fromUtf8(style.readAll()));
+            schedulingSettings();
+            std::cout << "Native scheduling controls passed\n";
+            return 0;
+        }
         if (app.arguments().contains("--ndi-status-only")) {
             QFile style(":/styles/light.qss");
             require(style.open(QIODevice::ReadOnly), "production stylesheet unavailable");
@@ -1072,6 +1218,7 @@ int main(int argc, char **argv) {
         }
         iconIdentity();
         cli();
+        schedulingSettings();
         settingsAndLocking();
         ndiEditorSources();
         liveNdiStatus();

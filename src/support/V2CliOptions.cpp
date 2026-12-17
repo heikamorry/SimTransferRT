@@ -1,4 +1,6 @@
 #include "support/V2CliOptions.h"
+#include "v2/ProducerWait.h"
+#include "v2/WorkerPlacement.h"
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -60,9 +62,39 @@ CliOptions parseV2Options(int argc, char **argv) {
             o.transport = v;
         } else if (a == "--mailbox-fast-path")
             o.config.mailboxFastPath = traceMode(value(), a);
-        else if (a == "--sample-lead-cap-us")
+        else if (a == "--worker-cpu") {
+            const auto v = value();
+            auto &s = o.config.scheduling;
+            if (s.cpu != CpuMode::Environment)
+                throw std::invalid_argument("Only one --worker-cpu is allowed");
+            if (v == "auto" || v == "system")
+                s.cpu = v == "auto" ? CpuMode::Automatic : CpuMode::System;
+            else {
+                const auto request = runner_detail::parseWorkerCpuRequest(v);
+                if (!request.mask || request.invalid)
+                    throw std::invalid_argument("--worker-cpu expects auto, system or a decimal mask");
+                s.cpu = CpuMode::Manual;
+                s.allowedMask = request.mask;
+            }
+        } else if (a == "--sample-lead") {
+            const auto v = value();
+            auto &s = o.config.scheduling;
+            if (s.lead != LeadMode::Environment)
+                throw std::invalid_argument("Only one --sample-lead is allowed");
+            if (v == "auto")
+                s.lead = LeadMode::Automatic;
+            else {
+                const auto lead = parseFixedSampleLead(v);
+                if (!lead.ndiUs || lead.invalid)
+                    throw std::invalid_argument("--sample-lead expects auto or NDI_US,EP_US");
+                s.lead = LeadMode::Fixed;
+                s.fixedNdiUs = lead.ndiUs;
+                s.fixedEpUs = lead.epUs;
+            }
+        } else if (a == "--sample-lead-cap-us") {
             o.config.sampleLeadCapUs = static_cast<unsigned>(number(value(), 4000));
-        else if (a == "--ndi-handoff-guard-us")
+            o.config.sampleLeadCapExplicit = true;
+        } else if (a == "--ndi-handoff-guard-us")
             o.config.ndiHandoffGuardUs = static_cast<unsigned>(number(value(), 400));
         else if (a == "--network-profile") {
             const auto n = parseNetworkProfile(value());
@@ -194,7 +226,9 @@ std::string v2CliHelp() {
            "  --transport native|asio-sync|asio-async (both CLIs default to native; the GUI is "
            "Asio-only)\n"
            "  --mailbox-fast-path on|off (four-slot SPSC frame handoff; default off)\n"
-           "  --sample-lead-cap-us 80..4000 (default 2000, capped at 1/8 of one period)\n"
+           "  --worker-cpu auto|system|DECIMAL_MASK (Windows, default auto)\n"
+           "  --sample-lead auto|NDI_US,EP_US (default adaptive from 2000 us, fixed 80..4000)\n"
+           "  --sample-lead-cap-us 80..4000 (legacy, instead of --sample-lead; all capped at period/8)\n"
            "  --ndi-handoff-guard-us 0..400 (0 disables the idle sender's NDI pre-wake)\n"
            "  --link-mbps 100|1000|2500 (compatibility alias; conflicting values fail)\n"
            "  --target 127.0.0.1 --port 5650 --bind 127.0.0.1 --command-port 5500\n"

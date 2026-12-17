@@ -14,7 +14,8 @@ set_target_properties(sim_rt_core PROPERTIES AUTOMOC OFF AUTORCC OFF)
 # V2 库包含采集、组帧、调度及接收逻辑。原生套接字和 Asio 另建目标，使引擎也可以链接测试用传输实现。
 add_library(sim_rt_v2 STATIC
     protocol/V2PacketCodec.cpp sources/AuroraCodec.cpp sources/AuroraSource.cpp sources/NdiSource.cpp
-    v2/Config.cpp v2/Engine.cpp v2/ProducerWait.cpp
+    v2/Config.cpp v2/Engine.cpp v2/ProducerWait.cpp v2/WorkerPlacement.cpp
+    v2/CpuAdvisor.cpp v2/AdaptivePlacement.cpp
     v2/Runner.cpp v2/RunnerReport.cpp v2/Receiver.cpp support/V2CliOptions.cpp
 )
 target_link_libraries(sim_rt_v2 PUBLIC sim_rt_core)
@@ -22,7 +23,8 @@ target_compile_definitions(sim_rt_v2 PUBLIC SIM_PRODUCT_VERSION="${PROJECT_VERSI
 target_compile_definitions(sim_rt_v2 PRIVATE SIM_BUILD_TYPE="$<CONFIG>" SIM_SOURCE_REV="${SIM_GIT_REV}" SIM_SOURCE_DIRTY="${SIM_GIT_DIRTY}")
 set_target_properties(sim_rt_v2 PROPERTIES AUTOMOC OFF AUTORCC OFF)
 if(WIN32)
-    target_link_libraries(sim_rt_v2 PRIVATE iphlpapi ws2_32)
+    target_sources(sim_rt_v2 PRIVATE v2/WindowsCpuMonitor.cpp)
+    target_link_libraries(sim_rt_v2 PRIVATE iphlpapi ws2_32 pdh)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(sim_rt_v2 PRIVATE v2/LinuxLink.cpp)
 endif()
